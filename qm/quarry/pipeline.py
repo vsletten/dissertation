@@ -179,13 +179,23 @@ def _gradient_method(mf: Any, settings: DftSettings) -> Any:
 
 
 def _r2scan3c_hessian_correction(
-    mol: Any, settings: DftSettings, *, step_bohr: float = 1e-5
+    mol: Any,
+    settings: DftSettings,
+    *,
+    step_bohr: float = 1e-5,
+    atmlst: list[int] | None = None,
 ) -> np.ndarray:
-    """Finite-difference the cheap D4+gCP gradient for the analytic Hessian."""
+    """Finite-difference the cheap D4+gCP gradient for the analytic Hessian.
+
+    When ``atmlst`` is provided, only displacements of those atoms are evaluated;
+    the returned tensor still has shape ``(natm, natm, 3, 3)`` with untouched rows
+    zeroed so callers slicing ``np.ix_(free, free)`` obtain the exact PHVA block.
+    """
     coords = np.asarray(mol.atom_coords(), dtype=float)
     work = mol.copy()
-    correction = np.empty((mol.natm, mol.natm, 3, 3))
-    for atom in range(mol.natm):
+    correction = np.zeros((mol.natm, mol.natm, 3, 3))
+    atoms_to_diff = range(mol.natm) if atmlst is None else atmlst
+    for atom in atoms_to_diff:
         for axis in range(3):
             displaced = coords.copy()
             displaced[atom, axis] += step_bohr
@@ -210,7 +220,9 @@ def _r2scan3c_hessian_correction(
     return correction
 
 
-def _hessian_method(mf: Any, settings: DftSettings) -> Any:
+def _hessian_method(
+    mf: Any, settings: DftSettings, *, atmlst: list[int] | None = None
+) -> Any:
     hessian = mf.Hessian()
     if _normalized_composite(settings) is None:
         return hessian
@@ -220,7 +232,7 @@ def _hessian_method(mf: Any, settings: DftSettings) -> Any:
         disp: str | None = None,
         with_3body: bool | None = None,
     ) -> np.ndarray:
-        return _r2scan3c_hessian_correction(method.base.mol, settings)
+        return _r2scan3c_hessian_correction(method.base.mol, settings, atmlst=atmlst)
 
     hessian.get_dispersion = MethodType(get_dispersion, hessian)
     return hessian
@@ -251,25 +263,92 @@ def _make_scf(mol: Any, settings: DftSettings) -> Any:
     return _attach_composite_energy(mf, settings)
 
 
-def energy(cluster: Cluster, settings: DftSettings) -> float:
-    """Single-point energy, Hartree."""
-    mf = _make_scf(build_mol(cluster, settings), settings)
+def _to_host_dm(dm: Any) -> np.ndarray:
+    """Copy an SCF density matrix (RHF/RKS or UHF/UKS, CPU or CuPy) to host float64."""
+    if hasattr(dm, "get"):
+        return np.asarray(dm.get(), dtype=float)
+    if isinstance(dm, tuple | list):
+        return np.asarray(
+            [part.get() if hasattr(part, "get") else part for part in dm],
+            dtype=float,
+        )
+    return np.asarray(dm, dtype=float)
+
+
+def _solve_scf_warm_or_cold(
+    cluster: Cluster,
+    settings: DftSettings,
+    *,
+    dm0: np.ndarray | None = None,
+    conv_tol: float | None = None,
+    conv_tol_grad: float | None = None,
+) -> tuple[Any, float]:
+    """Run SCF, optionally seeded from ``dm0`` with fail-safe cold MINAO retry.
+
+    Warm-starting from a nearby geometry's density matrix cuts SCF cycles 2--6x
+    while preserving the exact same converged electronic state. If a warm-started
+    SCF ever fails to converge, we discard the guess and run a clean cold SCF
+    from PySCF's default MINAO guess before raising.
+    """
+
+    def _build_mf() -> Any:
+        mf_obj = _make_scf(build_mol(cluster, settings), settings)
+        if conv_tol is not None:
+            mf_obj.conv_tol = min(
+                float(getattr(mf_obj, "conv_tol", conv_tol)), conv_tol
+            )
+        if conv_tol_grad is not None:
+            existing_grad_tol = getattr(mf_obj, "conv_tol_grad", None)
+            mf_obj.conv_tol_grad = (
+                min(float(existing_grad_tol), conv_tol_grad)
+                if existing_grad_tol is not None
+                else conv_tol_grad
+            )
+        return mf_obj
+
+    mf = _build_mf()
+    if dm0 is not None:
+        e = mf.kernel(dm0=dm0)
+        if mf.converged:
+            return mf, float(e)
+        mf = _build_mf()
     e = mf.kernel()
     if not mf.converged:
         raise RuntimeError(f"SCF did not converge for {cluster.name}")
-    return float(e)
+    return mf, float(e)
 
 
-def gradient(cluster: Cluster, settings: DftSettings) -> np.ndarray:
-    """Nuclear gradient, Hartree/Bohr, shape (n, 3)."""
-    mf = _make_scf(build_mol(cluster, settings), settings)
-    mf.kernel()
-    if not mf.converged:
-        raise RuntimeError(f"SCF did not converge for {cluster.name}")
+def energy(cluster: Cluster, settings: DftSettings) -> float:
+    """Single-point energy, Hartree."""
+    _, e = _solve_scf_warm_or_cold(cluster, settings)
+    return e
+
+
+def _gradient_with_dm0(
+    cluster: Cluster,
+    settings: DftSettings,
+    *,
+    dm0: np.ndarray | None = None,
+    conv_tol: float | None = None,
+    conv_tol_grad: float | None = None,
+) -> np.ndarray:
+    """Nuclear gradient, Hartree/Bohr, optionally warm-started from ``dm0``."""
+    mf, _ = _solve_scf_warm_or_cold(
+        cluster,
+        settings,
+        dm0=dm0,
+        conv_tol=conv_tol,
+        conv_tol_grad=conv_tol_grad,
+    )
     value = _gradient_method(mf, settings).kernel()
     if hasattr(value, "get"):
         value = value.get()
     return np.asarray(value)
+
+
+def gradient(cluster: Cluster, settings: DftSettings) -> np.ndarray:
+    """Nuclear gradient, Hartree/Bohr, shape (n, 3)."""
+    return _gradient_with_dm0(cluster, settings)
 
 
 @contextmanager
@@ -423,6 +502,13 @@ def frequencies(cluster: Cluster, settings: DftSettings) -> FrequencyResult:
     return _analyze_hessian(cluster, settings, mf.mol, hess, float(e))
 
 
+def _free_atom_indices(cluster: Cluster) -> list[int]:
+    """Sorted list of movable atom indices (complement of ``frozen_indices``)."""
+    n = len(cluster.symbols)
+    frozen = set(cluster.frozen_indices)
+    return [i for i in range(n) if i not in frozen]
+
+
 def frequencies_finite_difference(
     cluster: Cluster,
     settings: DftSettings,
@@ -435,31 +521,59 @@ def frequencies_finite_difference(
     it differentiates the same full energy gradient used by optimization,
     including D4+gCP, rather than accepting a fast analytic Hessian that yields
     an impossible index for a force-converged minimum.
+
+    For peripherally-frozen clusters (PHVA), only free atoms are displaced
+    (frozen rows/columns are discarded by ``_partial_hessian_analysis``), and
+    every tiny +/- ``step_bohr`` displacement warm-starts SCF from the
+    converged equilibrium density matrix ``dm0`` (with automatic cold retry).
     """
     if not np.isfinite(step_bohr) or step_bohr <= 0.0:
         raise ValueError("finite-difference Hessian step must be positive")
     n = len(cluster.symbols)
-    hess = np.empty((n, n, 3, 3))
+    # Finite-differencing gradients over +/- step_bohr (~1e-3 Bohr) amplifies
+    # SCF orbital-gradient residuals by ~1/(2*step_bohr), so tighten SCF
+    # convergence on warm-started FD steps well below PySCF's 3.16e-5 default.
+    fd_conv_tol = 1e-11
+    fd_conv_tol_grad = 1e-7
+    mf0, e0 = _solve_scf_warm_or_cold(
+        cluster, settings, conv_tol=fd_conv_tol, conv_tol_grad=fd_conv_tol_grad
+    )
+    dm0 = _to_host_dm(mf0.make_rdm1())
+    atoms_to_diff = (
+        _free_atom_indices(cluster) if cluster.frozen_indices else list(range(n))
+    )
+    hess = np.zeros((n, n, 3, 3))
     displacement_a = step_bohr * BOHR_TO_ANGSTROM
-    for atom in range(n):
+    for atom in atoms_to_diff:
         for axis in range(3):
             plus_coords = cluster.coords.copy()
             minus_coords = cluster.coords.copy()
             plus_coords[atom, axis] += displacement_a
             minus_coords[atom, axis] -= displacement_a
-            plus = gradient(replace(cluster, coords=plus_coords), settings)
-            minus = gradient(replace(cluster, coords=minus_coords), settings)
+            plus = _gradient_with_dm0(
+                replace(cluster, coords=plus_coords),
+                settings,
+                dm0=dm0,
+                conv_tol=fd_conv_tol,
+                conv_tol_grad=fd_conv_tol_grad,
+            )
+            minus = _gradient_with_dm0(
+                replace(cluster, coords=minus_coords),
+                settings,
+                dm0=dm0,
+                conv_tol=fd_conv_tol,
+                conv_tol_grad=fd_conv_tol_grad,
+            )
             hess[atom, :, axis, :] = (plus - minus) / (2.0 * step_bohr)
     matrix = hess.transpose(0, 2, 1, 3).reshape(3 * n, 3 * n)
     matrix = 0.5 * (matrix + matrix.T)
     hess = matrix.reshape(n, 3, n, 3).transpose(0, 2, 1, 3)
-    mol = build_mol(cluster, settings)
     return _analyze_hessian(
         cluster,
         settings,
-        mol,
+        mf0.mol,
         hess,
-        energy(cluster, settings),
+        e0,
     )
 
 
@@ -595,6 +709,204 @@ def _is_gpu_hessian_contiguity_assertion(err: AssertionError) -> bool:
     return False
 
 
+def _embed_partial_hessian(
+    n_atoms: int, free: list[int], sub_hess: np.ndarray
+) -> np.ndarray:
+    """Place a ``(nf, nf, 3, 3)`` free-atom Hessian block into ``(n, n, 3, 3)``."""
+    full = np.zeros((n_atoms, n_atoms, 3, 3), dtype=float)
+    full[np.ix_(free, free)] = sub_hess
+    return full
+
+
+def _gpu_free_block_hessian(
+    hessobj: Any, free: list[int], settings: DftSettings
+) -> np.ndarray:
+    """Exact GPU4PySCF PHVA Hessian solving CPSCF strictly over ``free`` atoms.
+
+    GPU4PySCF 1.8.1's ``Hessian.hess_elec`` asserts ``len(atmlst) == mol.natm``
+    and solves the iterative Krylov CPSCF equations for every frozen peripheral
+    atom even though PHVA discards the frozen block.  For restricted closed-shell
+    gas-phase SCF/DFT, the ``(free, free)`` block depends exclusively on
+    ``h1mo[free]``, ``mo1[free]``, and ``mo_e1[free]``.  Solving CPSCF on
+    ``free`` only cuts the dominant Krylov cost by ``natm / len(free)`` and also
+    bypasses GPU4PySCF 1.8.1's dispersion ``atmlst`` indexing bug.
+    """
+    import cupy as cp
+    from gpu4pyscf.hessian.rhf import ALIGNED
+    from gpu4pyscf.lib import logger
+    from gpu4pyscf.lib.cupy_helper import contract, get_avail_mem, krylov
+    from gpu4pyscf.pbc.gto import int1e
+    from pyscf import lib
+
+    log = logger.new_logger(hessobj, hessobj.verbose)
+    mol = hessobj.mol
+    mf = hessobj.base
+    mo_energy = cp.asarray(mf.mo_energy)
+    mo_occ = cp.asarray(mf.mo_occ)
+    mo_coeff = cp.asarray(mf.mo_coeff)
+    nao, nmo = mo_coeff.shape
+    occidx = mo_occ > 0
+    viridx = ~occidx
+    mocc = mo_coeff[:, occidx]
+    nocc = mocc.shape[1]
+    mocc_e = mocc * mo_energy[occidx]
+    e_i = mo_energy[occidx]
+    e_a = mo_energy[viridx]
+    level_shift = float(getattr(hessobj, "level_shift", 0.0) or 0.0)
+    e_ai = 1.0 / (e_a[:, None] + level_shift - e_i)
+    if cp.any(cp.isinf(e_ai)) or cp.any(cp.isnan(e_ai)):
+        raise ValueError("e_ai contains inf or nan (zero HOMO-LUMO gap)")
+
+    de2_full = hessobj.partial_hess_elec(
+        mo_energy, mo_coeff, mo_occ, None, hessobj.max_memory, log
+    )
+    free_idx = cp.asarray(free, dtype=cp.int64)
+    de2 = cp.asarray(de2_full)[cp.ix_(free_idx, free_idx)].copy()
+    del de2_full
+
+    h1mo_all = hessobj.make_h1(mo_coeff, mo_occ, None, None, log)
+    h1mo_free = cp.asarray(h1mo_all[free])
+    del h1mo_all
+
+    fx = hessobj.gen_vind(mo_coeff, mo_occ)
+
+    def fvind_vo(mo1: Any) -> Any:
+        mo1_mat = mo1.reshape(-1, nmo, nocc)
+        v = fx(mo1_mat).reshape(-1, nmo, nocc)
+        if level_shift != 0.0:
+            v -= mo1_mat * level_shift
+        v[:, viridx, :] *= e_ai
+        v[:, occidx, :] = 0
+        return v.reshape(-1, nmo * nocc)
+
+    ipovlp = -int1e.int1e_ipovlp(mol)
+    cp.get_default_memory_pool().free_all_blocks()
+
+    avail_mem = get_avail_mem()
+    blksize = int(
+        min(
+            avail_mem * 0.5 / (8 * 3 * (nao * nocc * 3 + nao * nao)),
+            avail_mem * 0.5 / (8 * nao * nao * 3 * 3),
+        )
+    )
+    if blksize < ALIGNED**2:
+        raise RuntimeError("GPU memory insufficient for solving CPHF equations")
+    blksize = (blksize // (ALIGNED**2)) * (ALIGNED**2)
+
+    nf = len(free)
+    mo1s = np.zeros((nf, 3, nmo, nocc))
+    e1s = np.zeros((nf, 3, nocc, nocc))
+    aoslices = mol.aoslice_by_atom()
+
+    for i0, i1 in lib.prange(0, nf, blksize):
+        atm_blk = free[i0:i1]
+        h1mo_blk = cp.asarray(h1mo_free[i0:i1])
+        s1mo_blk = cp.empty_like(h1mo_blk)
+        for k, atm_id in enumerate(atm_blk):
+            p0, p1 = aoslices[atm_id, 2:]
+            s1ao = cp.zeros((3, nao, nao))
+            s1ao[:, p0:p1] += ipovlp[:, p0:p1]
+            s1ao[:, :, p0:p1] += ipovlp[:, p0:p1].transpose(0, 2, 1)
+            tmp = contract("xij,jo->xio", s1ao, mocc)
+            s1mo_blk[k] = contract("xio,ip->xpo", tmp, mo_coeff)
+
+        mo1 = hs = h1mo_blk - s1mo_blk * e_i
+        mo_e1 = hs[:, :, occidx]
+        mo1[:, :, viridx] *= -e_ai
+        mo1[:, :, occidx] = -s1mo_blk[:, :, occidx] * 0.5
+        hs = s1mo_blk = h1mo_blk = None
+
+        tol = mf.conv_tol_cpscf * (i1 - i0)
+        raw_mo1 = krylov(
+            fvind_vo,
+            mo1.reshape(-1, nmo * nocc),
+            tol=tol,
+            max_cycle=hessobj.max_cycle,
+            verbose=log,
+        )
+        raw_mo1 = raw_mo1.reshape(i1 - i0, 3, nmo, nocc)
+        raw_mo1[:, :, occidx] = mo1[:, :, occidx]
+
+        v1 = fx(raw_mo1).reshape(i1 - i0, 3, nmo, nocc)
+        mo1[:, :, viridx] -= v1[:, :, viridx] * e_ai
+        mo_e1 += v1[:, :, occidx]
+        mo_e1 += mo1[:, :, occidx] * (e_i[:, None] - e_i)
+
+        mo1s[i0:i1] = mo1.get()
+        e1s[i0:i1] = mo_e1.get()
+        mo1 = raw_mo1 = mo_e1 = v1 = None
+
+    mo1_cp = cp.asarray(mo1s)
+    de2 += contract("kxpi,lypi->klxy", h1mo_free, mo1_cp) * 4
+    mo1_ao = contract("kxai,pa->kxpi", mo1_cp, mo_coeff)
+    mo_e1_cp = cp.asarray(e1s)
+
+    for k_idx, atm_id in enumerate(free):
+        p0, p1 = aoslices[atm_id, 2:]
+        s1ao = cp.zeros((3, nao, nao))
+        s1ao[:, p0:p1] += ipovlp[:, p0:p1]
+        s1ao[:, :, p0:p1] += ipovlp[:, p0:p1].transpose(0, 2, 1)
+
+        tmp = contract("xpq,pi->xiq", s1ao, mocc)
+        s1oo = contract("xiq,qj->xij", tmp, mocc)
+        de2[k_idx] -= contract("xij,kyij->kxy", s1oo, mo_e1_cp) * 2
+
+        s1mo = contract("xpq,qi->xpi", s1ao, mocc_e)
+        de2[k_idx] -= contract("xpi,kypi->kxy", s1mo, mo1_ao) * 4
+
+    de2 = (de2 + de2.transpose(1, 0, 3, 2)) * 0.5
+    hess_free = np.asarray(de2.get()) + np.asarray(hessobj.hess_nuc(mol, atmlst=free))
+    if mf.do_disp():
+        h_disp = hessobj.get_dispersion()
+        if hasattr(h_disp, "get"):
+            h_disp = h_disp.get()
+        hess_free = hess_free + np.asarray(h_disp)[np.ix_(free, free)]
+    return _embed_partial_hessian(mol.natm, free, hess_free)
+
+
+def _compute_hessian(mf: Any, cluster: Cluster, settings: DftSettings) -> Any:
+    """Compute full or exact free-atom PHVA Hessian for ``mf``."""
+    if not cluster.frozen_indices:
+        return _hessian_method(mf, settings).kernel()
+
+    free = _free_atom_indices(cluster)
+    n_atoms = len(cluster.symbols)
+    if not free:
+        return np.zeros((n_atoms, n_atoms, 3, 3), dtype=float)
+
+    hessobj = _hessian_method(mf, settings, atmlst=free)
+    if settings.use_gpu:
+        # Restricted closed-shell gas-phase GPU4PySCF Hessians: solve CPSCF only
+        # over free atoms. Open-shell, solvated, or mock objects fall through cleanly.
+        is_gpu_restricted = (
+            cluster.spin == 0
+            and settings.solvent is None
+            and "gpu4pyscf" in type(hessobj).__module__
+            and all(
+                hasattr(hessobj, attr)
+                for attr in ("partial_hess_elec", "make_h1", "gen_vind", "hess_nuc")
+            )
+        )
+        if is_gpu_restricted:
+            return _gpu_free_block_hessian(hessobj, free, settings)
+        return hessobj.kernel()
+
+    # CPU PySCF supports ``atmlst=free`` natively for non-DF gas-phase SCF/DFT
+    # without dispersion (PySCF 2.14's DF-RKS partial_hess_elec has an upstream
+    # broadcast bug when len(atmlst) < natm, so DF falls back to full kernel).
+    can_cpu_atmlst = (
+        not settings.density_fit
+        and settings.solvent is None
+        and settings.composite is None
+        and settings.dispersion is None
+        and "pyscf" in type(hessobj).__module__
+    )
+    if can_cpu_atmlst:
+        sub = hessobj.kernel(atmlst=free)
+        return _embed_partial_hessian(n_atoms, free, np.asarray(sub))
+    return hessobj.kernel()
+
+
 def _scf_hessian(cluster: Cluster, settings: DftSettings) -> tuple[Any, float, Any]:
     """Run SCF + Hessian, with a bounded CPU fallback for GPU backend defects.
 
@@ -608,7 +920,7 @@ def _scf_hessian(cluster: Cluster, settings: DftSettings) -> tuple[Any, float, A
     if not mf.converged:
         raise RuntimeError(f"SCF did not converge for {cluster.name}")
     try:
-        return mf, float(e), _hessian_method(mf, settings).kernel()
+        return mf, float(e), _compute_hessian(mf, cluster, settings)
     except AssertionError as gpu_error:
         if not settings.use_gpu or not _is_gpu_hessian_contiguity_assertion(gpu_error):
             raise
@@ -624,7 +936,7 @@ def _scf_hessian(cluster: Cluster, settings: DftSettings) -> tuple[Any, float, A
             raise RuntimeError(
                 f"CPU fallback SCF did not converge for {cluster.name}"
             ) from gpu_error
-        return cpu_mf, float(cpu_e), _hessian_method(cpu_mf, cpu_settings).kernel()
+        return cpu_mf, float(cpu_e), _compute_hessian(cpu_mf, cluster, cpu_settings)
 
 
 def _rotational_temperatures(

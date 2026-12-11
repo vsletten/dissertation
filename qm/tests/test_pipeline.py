@@ -501,3 +501,108 @@ class TestPartialHessian:
         freq = frequencies(bent, CHEAP)
         if freq.imaginary_mode is not None:
             assert np.allclose(freq.imaginary_mode[0], 0.0)
+
+    def test_finite_difference_phva_only_displaces_free_atoms_and_warm_starts(
+        self, opt_water, monkeypatch
+    ):
+        from dataclasses import replace
+
+        frozen = replace(opt_water, frozen_indices=[0])
+        real_grad = pipeline._gradient_with_dm0
+        recorded: list[tuple[np.ndarray, bool]] = []
+
+        def spy_grad(cluster, settings, *, dm0=None, **kwargs):
+            recorded.append((cluster.coords.copy(), dm0 is not None))
+            return real_grad(cluster, settings, dm0=dm0, **kwargs)
+
+        monkeypatch.setattr(pipeline, "_gradient_with_dm0", spy_grad)
+
+        numerical = frequencies_finite_difference(frozen, CHEAP, step_bohr=1e-3)
+        analytic = frequencies(frozen, CHEAP)
+
+        # 2 free atoms * 3 axes * 2 signs = 12 gradients (not 18 for 3 atoms).
+        assert len(recorded) == 12
+        assert all(has_dm0 for _, has_dm0 in recorded)
+        # Frozen atom 0 is never displaced.
+        assert all(np.allclose(c[0], frozen.coords[0]) for c, _ in recorded)
+        # Vibrational modes (>100 cm^-1) match analytic PHVA within 0.2 cm^-1;
+        # near-zero unprojected rotational modes (~20-30 cm^-1) amplify O(h^2)
+        # eigenvalue error by 1/(2*sqrt(lambda)), so allow 2.0 cm^-1 there.
+        assert numerical.frequencies_cm.shape == analytic.frequencies_cm.shape == (6,)
+        assert numerical.frequencies_cm[3:] == pytest.approx(
+            analytic.frequencies_cm[3:], abs=0.2
+        )
+        assert numerical.frequencies_cm[:3] == pytest.approx(
+            analytic.frequencies_cm[:3], abs=2.0
+        )
+        assert numerical.imaginary_cm == pytest.approx(analytic.imaginary_cm, abs=0.2)
+        assert numerical.electronic_hartree == pytest.approx(
+            analytic.electronic_hartree, abs=1e-10
+        )
+
+    def test_cpu_phva_uses_atmlst_free_and_matches_full_hessian_slice(self, opt_water):
+        from dataclasses import replace
+
+        frozen = replace(opt_water, frozen_indices=[0])
+        free = [1, 2]
+        mf = pipeline._make_scf(build_mol(frozen, CHEAP), CHEAP)
+        e_full = float(mf.kernel())
+        full_hess = np.asarray(mf.Hessian().kernel())
+        ref = pipeline._partial_hessian_analysis(
+            frozen, CHEAP, mf.mol, full_hess, e_full
+        )
+
+        # _compute_hessian takes the CPU atmlst=free path and embeds only free block.
+        phva_hess = pipeline._compute_hessian(mf, frozen, CHEAP)
+        assert np.allclose(phva_hess[0], 0.0)
+        assert np.allclose(phva_hess[:, 0], 0.0)
+        assert np.allclose(phva_hess[np.ix_(free, free)], full_hess[np.ix_(free, free)])
+
+        got = frequencies(frozen, CHEAP)
+        assert got.frequencies_cm == pytest.approx(ref.frequencies_cm, abs=1e-6)
+        assert got.imaginary_cm == pytest.approx(ref.imaginary_cm, abs=1e-6)
+
+    def test_r2scan3c_hessian_correction_atmlst_skips_frozen_atoms(
+        self, opt_water, monkeypatch
+    ):
+        mol = build_mol(opt_water, CHEAP)
+        calls = 0
+
+        def fake_corr(work_mol, *, gradient, use_gpu):
+            nonlocal calls
+            calls += 1
+            coords = np.asarray(work_mol.atom_coords(), dtype=float)
+            # Linear synthetic gradient so central difference is exact.
+            return {"gradient": 0.5 * coords}
+
+        monkeypatch.setattr(pipeline, "_r2scan3c_correction", fake_corr)
+
+        full = pipeline._r2scan3c_hessian_correction(mol, R2SCAN3C)
+        assert calls == 18
+
+        calls = 0
+        free = [1, 2]
+        partial = pipeline._r2scan3c_hessian_correction(mol, R2SCAN3C, atmlst=free)
+        assert calls == 12
+        assert np.allclose(partial[0], 0.0)
+        assert np.allclose(partial[np.ix_(free, free)], full[np.ix_(free, free)])
+
+    def test_solve_scf_warm_or_cold_retries_cold_when_warm_fails(self, monkeypatch):
+        attempts: list[bool] = []
+
+        class FakeScf:
+            def __init__(self):
+                self.converged = False
+
+            def kernel(self, dm0=None):
+                attempts.append(dm0 is not None)
+                self.converged = dm0 is None
+                return -75.0
+
+        monkeypatch.setattr(pipeline, "build_mol", lambda cluster, settings: object())
+        monkeypatch.setattr(pipeline, "_make_scf", lambda mol, settings: FakeScf())
+
+        mf, e = pipeline._solve_scf_warm_or_cold(water(), CHEAP, dm0=np.eye(3))
+        assert mf.converged is True
+        assert e == -75.0
+        assert attempts == [True, False]

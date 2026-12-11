@@ -92,6 +92,78 @@ class TestAseAdapter:
         f_numeric = -(e[0] - e[1]) / (2.0 * h)
         assert f_analytic == pytest.approx(f_numeric, abs=1e-3)
 
+    def test_warm_start_reuses_dm0_within_guard_and_matches_cold(self):
+        from ase import Atoms
+
+        w = water()
+        atoms_warm = Atoms(symbols=w.symbols, positions=w.coords.copy())
+        calc_warm = make_ase_calculator(CHEAP, w.charge, w.spin)
+        atoms_warm.calc = calc_warm
+
+        # Step 1: cold SCF populates dm0 cache.
+        _ = atoms_warm.get_forces()
+        assert calc_warm.scf_calls == 1
+        assert calc_warm.warm_starts == 0
+
+        # Step 2: tiny 0.02 A shift triggers warm-start and matches cold parity.
+        atoms_warm.positions[1, 0] += 0.02
+        e_warm = atoms_warm.get_potential_energy()
+        f_warm = atoms_warm.get_forces()
+        assert calc_warm.warm_starts == 1
+        assert calc_warm.warm_start_fallbacks == 0
+
+        atoms_cold = Atoms(symbols=w.symbols, positions=atoms_warm.positions.copy())
+        atoms_cold.calc = make_ase_calculator(CHEAP, w.charge, w.spin, warm_start=False)
+        # Default PySCF conv_tol_grad (3.16e-5) bounds force parity to ~1e-4 eV/A
+        # (~2e-6 Ha/Bohr), well below Sella's 0.02 eV/A convergence threshold.
+        assert e_warm == pytest.approx(atoms_cold.get_potential_energy(), abs=1e-8)
+        assert f_warm == pytest.approx(atoms_cold.get_forces(), abs=1e-4)
+
+        # Step 3: large 1.0 A jump exceeds displacement guard -> cold SCF.
+        atoms_warm.positions[1, 0] += 1.0
+        _ = atoms_warm.get_forces()
+        assert calc_warm.warm_starts == 1
+
+    def test_warm_start_falls_back_to_cold_if_scf_unconverged(self, monkeypatch):
+        from ase import Atoms
+
+        import quarry.ts as ts_mod
+
+        w = water()
+        calls: list[bool] = []
+
+        class FakeGrad:
+            def kernel(self):
+                return np.zeros((3, 3))
+
+        class FakeScf:
+            def __init__(self):
+                self.converged = False
+
+            def kernel(self, dm0=None):
+                calls.append(dm0 is not None)
+                self.converged = dm0 is None
+                return -75.0
+
+            def make_rdm1(self):
+                return np.eye(7)
+
+        monkeypatch.setattr(ts_mod, "build_mol", lambda cluster, settings: object())
+        monkeypatch.setattr(ts_mod, "_make_scf", lambda mol, settings: FakeScf())
+        monkeypatch.setattr(ts_mod, "_gradient_method", lambda mf, settings: FakeGrad())
+
+        atoms = Atoms(symbols=w.symbols, positions=w.coords.copy())
+        calc = ts_mod.make_ase_calculator(CHEAP, w.charge, w.spin)
+        atoms.calc = calc
+
+        _ = atoms.get_forces()
+        atoms.positions[1, 0] += 0.01
+        _ = atoms.get_forces()
+
+        assert calls == [False, True, False]
+        assert calc.warm_starts == 1
+        assert calc.warm_start_fallbacks == 1
+
     def test_cartesian_trust_region_is_flat_bottomed_and_fail_closed(self):
         from ase import Atoms
         from ase.calculators.calculator import Calculator, all_changes
@@ -833,6 +905,29 @@ class TestConstraints:
         # Stretching an O-H bond off equilibrium must cost energy.
         assert scan[1][1] > scan[0][1]
         assert scan_maximum(scan).name.endswith("r1.30")
+
+    def test_constrained_scan_reuses_converged_energy_without_extra_scf(
+        self, monkeypatch
+    ):
+        import quarry.ts as ts_mod
+
+        w = optimize(water(), CHEAP)
+        fallback_calls = 0
+        real_solve = ts_mod._solve_scf_warm_or_cold
+
+        def spy_solve(*args, **kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            return real_solve(*args, **kwargs)
+
+        monkeypatch.setattr(ts_mod, "_solve_scf_warm_or_cold", spy_solve)
+        scan = ts_mod.constrained_scan(
+            w, CHEAP, atom_i=0, atom_j=1, distances_a=[1.10, 1.25]
+        )
+
+        assert fallback_calls == 0
+        for _r, e_scan, cl in scan:
+            assert e_scan == pytest.approx(energy(cl, CHEAP), abs=1e-8)
 
     def test_optimize_respects_frozen_atoms(self):
         from dataclasses import replace
