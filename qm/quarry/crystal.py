@@ -514,6 +514,9 @@ def from_deck_cell(
     if reactive_frozen:
         raise RuntimeError("reactive center landed in the frozen shell")
 
+    crystal_roles: dict[int, str] = {attacked_index: f"{symbols[attacked_index]}_atk"}
+    if bridge_index is not None and bridge_index != attacked_index:
+        crystal_roles[bridge_index] = "Obr"
     tag = f"{site_kind.lower()}-c{center_site}-s{metal_shells}-n{resolved_n_intact}"
     cluster = Cluster(
         name=name or f"crystal-{tag}",
@@ -523,6 +526,7 @@ def from_deck_cell(
         frozen_indices=frozen,
         site_family=KIND_TO_FAMILY[site_kind],
         note=f"cut from {Path(deck_path).name} cell",
+        roles=crystal_roles,
     )
     return CrystalCluster(
         cluster=cluster,
@@ -609,12 +613,21 @@ def attack_complex(
     if cc.bridge_index is not None and len(attacker.symbols) > 1:
         rot = _rotation_between(shifted[1], c.coords[cc.bridge_index] - best_target)
         shifted = shifted @ rot.T
+    attacker_roles = dict(attacker.roles)
+    if not attacker_roles and attacker.symbols and attacker.symbols[0] == "O":
+        attacker_roles[0] = "Ow"
+        h_ord = 1
+        for idx in range(1, len(attacker.symbols)):
+            if attacker.symbols[idx] == "H":
+                attacker_roles[idx] = f"Hw{h_ord}"
+                h_ord += 1
     moved = Cluster(
         name=attacker.name,
         symbols=list(attacker.symbols),
         coords=shifted + best_target,
         charge=attacker.charge,
         spin=attacker.spin,
+        roles=attacker_roles,
     )
     ow_index = len(c.symbols)
     return merge(c, moved, name=f"{c.name}+{attacker.name}"), ow_index

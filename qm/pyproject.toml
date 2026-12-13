@@ -14,6 +14,9 @@ dependencies = [
     "goodvibes>=3.2",
 ]
 
+[project.scripts]
+quarry = "quarry.cli:main"
+
 [project.optional-dependencies]
 # GPU extra is intentionally not installed in CI/test environments; it only
 # means something on the RTX 4090 workstation (see SURVEY.md §3).
