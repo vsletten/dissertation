@@ -11,6 +11,8 @@ acceleration when ``quarry.surrogate`` is installed.
 
 from __future__ import annotations
 
+import importlib.util
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,15 +28,15 @@ from quarry.pipeline import (
     DftSettings,
     FrequencyResult,
     _analyze_hessian,
+    _make_scf,
     build_mol,
+    constraints_file,
     energy,
     frequencies,
     frequencies_finite_difference,
-    optimize,
 )
 from quarry.ts import (
     HARTREE_TO_EV,
-    constrained_scan,
     find_ts,
     has_interior_maximum,
     make_ase_calculator,
@@ -304,6 +306,19 @@ def make_orbmol_ase_calculator(
     return QuarryOrbMolCalculator()
 
 
+def _ensure_dft_dependencies(settings: DftSettings) -> None:
+    """Verify optional dispersion runtime packages required by CPU DFT presets."""
+    if (
+        not settings.use_gpu
+        and (settings.composite == "r2scan-3c" or settings.dispersion is not None)
+        and importlib.util.find_spec("pyscf.dispersion") is None
+    ):
+        raise ImportError(
+            "CPU dispersion / r2SCAN-3c ('fast-dft') requires 'pyscf-dispersion'. "
+            "Install with: uv pip install 'pyscf-dispersion>=1.2'"
+        )
+
+
 def make_tier_calculator(
     tier: str | TierSpec | DftSettings,
     *,
@@ -316,6 +331,7 @@ def make_tier_calculator(
     if spec.kind == "dft":
         if spec.dft is None:
             raise RuntimeError("DFT TierSpec is missing DftSettings")
+        _ensure_dft_dependencies(spec.dft)
         return make_ase_calculator(spec.dft, charge, spin)
     if spec.kind == "orbmol":
         if not spec.orbmol_model:
@@ -530,7 +546,7 @@ def _ase_sella_minimize(
                 f"fmax {proj_fmax:.6f} eV/A >= {fmax_ev_a:.6f} eV/A"
             )
     else:
-        forces = np.asarray(atoms.get_forces(), dtype=float)
+        forces = np.asarray(atoms.get_forces(apply_constraint=False), dtype=float)
         mov_fmax, _, _ = _movable_force_stats(forces, cluster.frozen_indices)
         if mov_fmax >= fmax_ev_a:
             raise RuntimeError(
@@ -545,6 +561,192 @@ def _ase_sella_minimize(
         ),
         e_hartree,
     )
+
+
+def _dft_geometric_conv_kwargs(fmax_ev_a: float) -> dict[str, float]:
+    """Map an ``eV/A`` max-atom-force threshold onto geomeTRIC ``Eh/Bohr`` criteria."""
+    gmax_eh_bohr = float(fmax_ev_a) * (BOHR_TO_ANGSTROM / HARTREE_TO_EV)
+    scale = gmax_eh_bohr / 4.5e-4
+    conv: dict[str, float] = {
+        "convergence_gmax": gmax_eh_bohr,
+        "convergence_grms": gmax_eh_bohr,
+    }
+    if scale > 1.0:
+        conv["convergence_dmax"] = 1.8e-3 * scale
+        conv["convergence_drms"] = 1.2e-3 * scale
+        conv["convergence_energy"] = 1.0e-6 * (scale**2)
+    return conv
+
+
+def _dft_optimize(
+    cluster: Cluster,
+    settings: DftSettings,
+    *,
+    fmax_ev_a: float,
+    max_steps: int,
+) -> Cluster:
+    """Unconstrained or frozen-shell PySCF optimization honoring ``fmax_ev_a``."""
+    from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
+
+    _ensure_dft_dependencies(settings)
+    mf = _make_scf(build_mol(cluster, settings), settings)
+    evaluated_steps: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def _record_step(envs: dict[str, Any]) -> None:
+        scanner = envs.get("g_scanner")
+        if scanner is not None and not getattr(scanner, "converged", True):
+            return
+        step_coords = envs.get("coords")
+        step_grad = envs.get("gradients")
+        if step_coords is not None and step_grad is not None:
+            evaluated_steps.append(
+                (
+                    np.asarray(step_coords, dtype=float).copy(),
+                    np.asarray(step_grad, dtype=float).copy(),
+                )
+            )
+
+    conv_kwargs = _dft_geometric_conv_kwargs(fmax_ev_a)
+    if cluster.frozen_indices:
+        atoms = ",".join(str(i + 1) for i in sorted(cluster.frozen_indices))
+        constraint = f"$freeze\nxyz {atoms}\n"
+        with constraints_file(constraint) as path:
+            converged, mol_opt = geometric_kernel(
+                mf,
+                assert_convergence=True,
+                maxsteps=max_steps,
+                constraints=path,
+                callback=_record_step,
+                **conv_kwargs,
+            )
+    else:
+        converged, mol_opt = geometric_kernel(
+            mf,
+            assert_convergence=True,
+            maxsteps=max_steps,
+            callback=_record_step,
+            **conv_kwargs,
+        )
+
+    if not converged:
+        raise RuntimeError(
+            f"geometry optimization did not converge within {max_steps} steps"
+        )
+
+    final_bohr = np.asarray(mol_opt.atom_coords(), dtype=float)
+    optimized = replace(
+        cluster,
+        symbols=[mol_opt.atom_symbol(i) for i in range(mol_opt.natm)],
+        coords=final_bohr * BOHR_TO_ANGSTROM,
+    )
+
+    matched_grad: np.ndarray | None = None
+    for step_bohr, step_grad in reversed(evaluated_steps):
+        if step_bohr.shape == final_bohr.shape and np.allclose(
+            step_bohr, final_bohr, atol=1e-12, rtol=0.0
+        ):
+            matched_grad = step_grad
+            break
+
+    if matched_grad is not None:
+        forces_ev_a = -matched_grad * (HARTREE_TO_EV / BOHR_TO_ANGSTROM)
+        mov_fmax, _, _ = _movable_force_stats(forces_ev_a, optimized.frozen_indices)
+    else:
+        mov_fmax = tier_single_point(optimized, settings).movable_fmax_ev_a
+
+    if mov_fmax >= fmax_ev_a:
+        remaining = max(1, max_steps - len(evaluated_steps))
+        calc = make_ase_calculator(settings, optimized.charge, optimized.spin)
+        polished, _ = _ase_sella_minimize(
+            optimized,
+            calc,
+            fixed_distances=[],
+            fmax_ev_a=fmax_ev_a,
+            max_steps=remaining,
+            distance_tolerance_a=1e-3,
+            suffix="opt",
+        )
+        return replace(polished, name=optimized.name)
+
+    return optimized
+
+
+def _dft_constrained_scan(
+    cluster: Cluster,
+    settings: DftSettings,
+    *,
+    atom_i: int,
+    atom_j: int,
+    distances_a: list[float],
+    fixed_distances: list[tuple[int, int, float]],
+    fmax_ev_a: float,
+    max_steps: int,
+) -> list[tuple[float, float, Cluster]]:
+    """Relaxed 1D distance scan on a PySCF DFT tier honoring ``fmax_ev_a``."""
+    from pyscf.geomopt.geometric_solver import kernel as geometric_kernel
+
+    _ensure_dft_dependencies(settings)
+    conv_kwargs = _dft_geometric_conv_kwargs(fmax_ev_a)
+    results: list[tuple[float, float, Cluster]] = []
+    current = cluster
+
+    for r in distances_a:
+        constraint = f"$set\ndistance {atom_i + 1} {atom_j + 1} {r:.8f}\n"
+        for fi, fj, fr in fixed_distances:
+            constraint += f"distance {fi + 1} {fj + 1} {fr:.8f}\n"
+        if current.frozen_indices:
+            frozen = ",".join(str(k + 1) for k in sorted(current.frozen_indices))
+            constraint += f"$freeze\nxyz {frozen}\n"
+
+        mf = _make_scf(build_mol(current, settings), settings)
+        evaluated_steps: list[tuple[np.ndarray, float]] = []
+
+        def _record_step(
+            envs: dict[str, Any],
+            steps: list[tuple[np.ndarray, float]] = evaluated_steps,
+        ) -> None:
+            scanner = envs.get("g_scanner")
+            if scanner is not None and not getattr(scanner, "converged", True):
+                return
+            step_coords = envs.get("coords")
+            step_energy = envs.get("energy")
+            if step_coords is not None and step_energy is not None:
+                steps.append(
+                    (np.asarray(step_coords, dtype=float).copy(), float(step_energy))
+                )
+
+        with constraints_file(constraint) as path:
+            converged, mol_opt = geometric_kernel(
+                mf,
+                assert_convergence=True,
+                maxsteps=max_steps,
+                constraints=path,
+                callback=_record_step,
+                **conv_kwargs,
+            )
+        if not converged:
+            raise RuntimeError(
+                f"constrained scan at r={r:.4f} A did not converge within "
+                f"{max_steps} steps"
+            )
+
+        final_bohr = np.asarray(mol_opt.atom_coords(), dtype=float)
+        coords = final_bohr * BOHR_TO_ANGSTROM
+        current = replace(current, coords=coords, name=f"{cluster.name}-r{r:.2f}")
+
+        reused_energy: float | None = None
+        for step_bohr, step_e in reversed(evaluated_steps):
+            if step_bohr.shape == final_bohr.shape and np.allclose(
+                step_bohr, final_bohr, atol=1e-12, rtol=0.0
+            ):
+                reused_energy = step_e
+                break
+        e_val = (
+            reused_energy if reused_energy is not None else energy(current, settings)
+        )
+        results.append((r, float(e_val), current))
+
+    return results
 
 
 def tier_optimize(
@@ -569,8 +771,14 @@ def tier_optimize(
     if spec.kind == "dft":
         if spec.dft is None:
             raise RuntimeError("DFT TierSpec is missing DftSettings")
+        _ensure_dft_dependencies(spec.dft)
         if not resolved_fixed:
-            return optimize(cluster, spec.dft, max_steps=max_steps)
+            return _dft_optimize(
+                cluster,
+                spec.dft,
+                fmax_ev_a=fmax_ev_a,
+                max_steps=max_steps,
+            )
         return relax_at_fixed_distances(
             cluster,
             spec.dft,
@@ -663,17 +871,23 @@ def tier_scan(
         if fkey == driven_key:
             raise ValueError("driven scan pair must not also appear in fixed_distances")
 
+    if not np.isfinite(fmax_ev_a) or fmax_ev_a <= 0.0:
+        raise ValueError("fmax_ev_a must be finite and positive")
+    if max_steps <= 0:
+        raise ValueError("max_steps must be positive")
+
     spec = resolve_tier(tier, use_gpu=use_gpu)
     if spec.kind == "dft":
         if spec.dft is None:
             raise RuntimeError("DFT TierSpec is missing DftSettings")
-        points = constrained_scan(
+        points = _dft_constrained_scan(
             cluster,
             spec.dft,
             atom_i=idx_i,
             atom_j=idx_j,
             distances_a=grid,
             fixed_distances=resolved_fixed,
+            fmax_ev_a=fmax_ev_a,
             max_steps=max_steps,
         )
     else:
@@ -710,6 +924,64 @@ def tier_scan(
         peak_index=peak_idx,
         has_interior_crest=has_interior_maximum(points),
     )
+
+
+def _seed_lanczos_v0_if_stationary(dyn: Any) -> None:
+    """Seed ``dyn.pes.v0`` in ``Ufree`` coordinates when ``||g_free|| ~ 0``.
+
+    Sella initializes Lanczos with ``g / ||g||`` whenever ``v0 is None``; at an
+    exact stationary point ``0 / 0`` produces ``NaN`` and ``MGS failed``.
+    """
+    if dyn.pes.v0 is not None:
+        return
+    free_basis = dyn.pes.get_Ufree()
+    if free_basis is None:
+        return
+    fb = np.asarray(free_basis, dtype=float)
+    n_free = int(fb.shape[1])
+    if n_free <= 0:
+        return
+    g_free = np.asarray(dyn.pes.get_g(), dtype=float) @ fb
+    if float(np.linalg.norm(g_free)) < 1e-10:
+        seed = np.arange(1, n_free + 1, dtype=float)
+        dyn.pes.v0 = seed / float(np.linalg.norm(seed))
+
+
+def _lowest_projected_curvature(
+    cluster: Cluster,
+    calc: Any,
+    *,
+    frozen_indices: list[int],
+    internal: bool,
+) -> float:
+    """Probe lowest projected Sella Hessian eigenvalue at ``cluster``."""
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+    from sella import Sella
+
+    probe_atoms = Atoms(symbols=cluster.symbols, positions=cluster.coords.copy())
+    probe_atoms.calc = calc
+    if frozen_indices:
+        probe_atoms.set_constraint(FixAtoms(indices=frozen_indices))
+    probe_kwargs: dict[str, Any] = {
+        "order": 1,
+        "internal": internal,
+        "logfile": "/dev/null",
+    }
+    if not internal and frozen_indices:
+        probe_kwargs["proj_rot"] = False
+        probe_kwargs["proj_trans"] = False
+    probe_dyn = Sella(probe_atoms, **probe_kwargs)
+    probe_atoms.get_forces()
+    _seed_lanczos_v0_if_stationary(probe_dyn)
+    probe_dyn.pes.diag(**probe_dyn.diagkwargs)
+    proj_evals = np.asarray(
+        probe_dyn.pes.get_HL_projected(probe_dyn.pes.get_Unred()).evals,
+        dtype=float,
+    )
+    if proj_evals.size == 0:
+        return float("nan")
+    return float(proj_evals[0])
 
 
 def _ase_sella_find_ts(
@@ -765,27 +1037,34 @@ def _ase_sella_find_ts(
 
     if dyn.pes.H.evals is None:
         atoms.get_forces()
+        _seed_lanczos_v0_if_stationary(dyn)
         dyn.pes.diag(**dyn.diagkwargs)
     proj_evals = np.asarray(
         dyn.pes.get_HL_projected(dyn.pes.get_Unred()).evals, dtype=float
     )
-    if proj_evals.size == 0 or float(proj_evals[0]) >= 0.0:
-        lowest = float(proj_evals[0]) if proj_evals.size else float("nan")
+    lowest = float(proj_evals[0]) if proj_evals.size else float("nan")
+    if not np.isfinite(lowest) or lowest >= -1e-6:
         raise RuntimeError(
             f"Sella on tier '{tier_name}' stopped at a non-saddle stationary "
-            f"point (lowest projected curvature {lowest:.6f} >= 0)"
+            f"point (lowest projected curvature {lowest:.6f} >= -1e-6)"
         )
 
-    forces = np.asarray(atoms.get_forces(), dtype=float)
-    search_fmax, _, _ = _movable_force_stats(forces, search_frozen)
+    raw_forces = np.asarray(atoms.get_forces(apply_constraint=False), dtype=float)
+    search_fmax, _, _ = _movable_force_stats(raw_forces, search_frozen)
     if search_fmax >= fmax_ev_a:
         raise RuntimeError(
             f"Sella reported convergence on tier '{tier_name}' with search fmax "
             f"{search_fmax:.6f} eV/A >= {fmax_ev_a:.6f} eV/A"
         )
     full_movable_fmax, full_movable_frms, _ = _movable_force_stats(
-        forces, cluster.frozen_indices
+        raw_forces, cluster.frozen_indices
     )
+    if full_movable_fmax >= fmax_ev_a:
+        raise RuntimeError(
+            f"Sella active-subspace search on tier '{tier_name}' left unrelaxed "
+            f"spectator forces (physical fmax {full_movable_fmax:.6f} eV/A >= "
+            f"{fmax_ev_a:.6f} eV/A)"
+        )
     e_ev = float(atoms.get_potential_energy())
     ts_cluster = replace(
         cluster, coords=atoms.positions.copy(), name=f"{cluster.name}-ts"
@@ -885,6 +1164,7 @@ def tier_find_ts(
     if delta_from is not None:
         if spec.kind != "dft" or spec.dft is None:
             raise ValueError("delta_from requires a target DFT tier")
+        _ensure_dft_dependencies(spec.dft)
         try:
             from quarry.surrogate import find_ts_delta
         except ImportError as exc:
@@ -913,57 +1193,55 @@ def tier_find_ts(
         receipt = dict(receipt)
         receipt["tier"] = spec.name
         receipt["active_subspace_seed"] = active_indices is not None
+        if active_indices is not None or set(ts_cluster.frozen_indices) != set(
+            cluster.frozen_indices
+        ):
+            ts_cluster = replace(
+                ts_cluster, frozen_indices=list(cluster.frozen_indices)
+            )
+            sp_delta = tier_single_point(ts_cluster, spec, use_gpu=use_gpu)
+            receipt["physical_fmax_ev_a"] = sp_delta.movable_fmax_ev_a
+            receipt["physical_frms_ev_a"] = sp_delta.movable_frms_ev_a
+        phys_fmax = float(receipt.get("physical_fmax_ev_a", math.inf))
+        if not math.isfinite(phys_fmax) or phys_fmax >= fmax_ev_a:
+            raise RuntimeError(
+                f"Delta-Sella on tier '{spec.name}' left movable forces above "
+                f"threshold (physical fmax {phys_fmax:.6f} eV/A >= "
+                f"{fmax_ev_a:.6f} eV/A)"
+            )
         if "final_energy_ev" in receipt and "final_energy_hartree" not in receipt:
             receipt["final_energy_hartree"] = (
                 float(receipt["final_energy_ev"]) / HARTREE_TO_EV
             )
+        if seed_receipt is not None:
+            receipt["seed_receipt"] = seed_receipt
         return ts_cluster, receipt
 
     if spec.kind == "dft":
         if spec.dft is None:
             raise RuntimeError("DFT TierSpec is missing DftSettings")
+        _ensure_dft_dependencies(spec.dft)
         # Guard against ASE 3.29 returning step-0 convergence on an input minimum
         # before Sella ever evaluates curvature.
         init_sp = tier_single_point(working_guess, spec, use_gpu=use_gpu)
         init_search_frozen = saddle_search_frozen_indices(working_guess, active_indices)
         init_fmax, _, _ = _movable_force_stats(init_sp.forces_ev_a, init_search_frozen)
         if init_fmax < fmax_ev_a:
-            from ase import Atoms
-            from ase.constraints import FixAtoms
-            from sella import Sella
-
-            probe_atoms = Atoms(
-                symbols=working_guess.symbols,
-                positions=working_guess.coords.copy(),
+            init_curv = _lowest_projected_curvature(
+                working_guess,
+                make_tier_calculator(
+                    spec,
+                    charge=working_guess.charge,
+                    spin=working_guess.spin,
+                    use_gpu=use_gpu,
+                ),
+                frozen_indices=init_search_frozen,
+                internal=resolved_internal,
             )
-            probe_atoms.calc = make_tier_calculator(
-                spec,
-                charge=working_guess.charge,
-                spin=working_guess.spin,
-                use_gpu=use_gpu,
-            )
-            if init_search_frozen:
-                probe_atoms.set_constraint(FixAtoms(indices=init_search_frozen))
-            probe_kwargs: dict[str, Any] = {
-                "order": 1,
-                "internal": resolved_internal,
-                "logfile": "/dev/null",
-            }
-            if not resolved_internal and init_search_frozen:
-                probe_kwargs["proj_rot"] = False
-                probe_kwargs["proj_trans"] = False
-            probe_dyn = Sella(probe_atoms, **probe_kwargs)
-            probe_atoms.get_forces()
-            probe_dyn.pes.diag(**probe_dyn.diagkwargs)
-            proj_evals = np.asarray(
-                probe_dyn.pes.get_HL_projected(probe_dyn.pes.get_Unred()).evals,
-                dtype=float,
-            )
-            if proj_evals.size == 0 or float(proj_evals[0]) >= 0.0:
-                lowest = float(proj_evals[0]) if proj_evals.size else float("nan")
+            if not np.isfinite(init_curv) or init_curv >= -1e-6:
                 raise RuntimeError(
                     f"Sella on tier '{spec.name}' stopped at a non-saddle stationary "
-                    f"point (lowest projected curvature {lowest:.6f} >= 0)"
+                    f"point (lowest projected curvature {init_curv:.6f} >= -1e-6)"
                 )
         ts_cluster = find_ts(
             working_guess,
@@ -975,15 +1253,43 @@ def tier_find_ts(
             internal=resolved_internal,
             active_indices=active_indices,
         )
-        sp = tier_single_point(ts_cluster, spec, use_gpu=use_gpu)
         search_frozen = saddle_search_frozen_indices(ts_cluster, active_indices)
+        final_curv = _lowest_projected_curvature(
+            ts_cluster,
+            make_tier_calculator(
+                spec,
+                charge=ts_cluster.charge,
+                spin=ts_cluster.spin,
+                use_gpu=use_gpu,
+            ),
+            frozen_indices=search_frozen,
+            internal=resolved_internal,
+        )
+        if not np.isfinite(final_curv) or final_curv >= -1e-6:
+            raise RuntimeError(
+                f"Sella on tier '{spec.name}' stopped at a non-saddle stationary "
+                f"point (lowest projected curvature {final_curv:.6f} >= -1e-6)"
+            )
+        sp = tier_single_point(ts_cluster, spec, use_gpu=use_gpu)
         search_fmax, _, _ = _movable_force_stats(sp.forces_ev_a, search_frozen)
+        if search_fmax >= fmax_ev_a:
+            raise RuntimeError(
+                f"Sella reported convergence on tier '{spec.name}' with search fmax "
+                f"{search_fmax:.6f} eV/A >= {fmax_ev_a:.6f} eV/A"
+            )
+        if sp.movable_fmax_ev_a >= fmax_ev_a:
+            raise RuntimeError(
+                f"Sella active-subspace search on tier '{spec.name}' left unrelaxed "
+                f"spectator forces (physical fmax {sp.movable_fmax_ev_a:.6f} eV/A >= "
+                f"{fmax_ev_a:.6f} eV/A)"
+            )
         receipt = {
             "method": "sella-dft",
             "tier": spec.name,
             "search_fmax_ev_a": search_fmax,
             "physical_fmax_ev_a": sp.movable_fmax_ev_a,
             "physical_frms_ev_a": sp.movable_frms_ev_a,
+            "lowest_projected_curvature": final_curv,
             "active_subspace_seed": active_indices is not None,
             "final_energy_ev": sp.energy_ev,
             "final_energy_hartree": sp.energy_hartree,
@@ -1089,6 +1395,7 @@ def tier_frequencies(
     if spec.kind == "dft":
         if spec.dft is None:
             raise RuntimeError("DFT TierSpec is missing DftSettings")
+        _ensure_dft_dependencies(spec.dft)
         use_fd = method == "fd" or (method == "auto" and spec.dft.composite is not None)
         if use_fd:
             return frequencies_finite_difference(cluster, spec.dft, step_bohr=step_bohr)

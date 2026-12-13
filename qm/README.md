@@ -36,7 +36,7 @@ rate module, the emitters, and the provenance store.
 
 ```bash
 cd qm
-uv sync --extra dev        # CPU stack + test tooling + `quarry` CLI
+uv sync --extra dev        # CPU stack + test tooling + `quarry` CLI (includes pyscf-dispersion on Linux for `fast-dft`)
 uv run pytest              # fast, CPU-only gate (tiny molecules, small basis)
 ```
 

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import importlib.util
 import io
 import json
+import os
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,11 +21,16 @@ from quarry.clusters import (
     Cluster,
     SiteFamily,
     aluminosilicate_dimer,
+    bridge_side_hydronium_endpoints,
+    concerted_acid_relay_endpoints,
     disilicate,
     dump_xyz_frames,
     hydrolysis_complex,
     load_xyz_frames,
     merge,
+    protonated_bridge_complex,
+    sanitize_terminal_text,
+    separated_acid_relay_endpoints,
     water,
 )
 from quarry.crystal import attack_complex, from_deck_cell
@@ -253,6 +261,99 @@ class TestClusterRolesAndExtXyz:
         assert attacked_cl.atom_index("Si_atk") == cc.attacked_index
         assert attacked_cl.atom_index("Ow") == ow_idx
 
+        # Acid / microsolvated / relay builders preserve source dimer roles
+        tagged_dimer = disilicate().with_roles({3: "O_term"})
+        pb = protonated_bridge_complex(tagged_dimer, n_water=3)
+        assert pb.atom_index("Obr") == 0
+        assert pb.atom_index("Si_atk") == 1
+        assert pb.atom_index("O_term") == 3
+        assert pb.atom_index("Ow") == len(tagged_dimer.symbols)
+
+        c_rel = concerted_acid_relay_endpoints(
+            tagged_dimer, n_water=3, family="bridge-donor-chain"
+        )
+        for ep in (c_rel.reactant, c_rel.product):
+            assert ep.atom_index("Obr") == 0
+            assert ep.atom_index("Si_atk") == 1
+            assert ep.atom_index("O_term") == 3
+            assert ep.atom_index("Ow") == c_rel.ow_index
+
+        s_rel = separated_acid_relay_endpoints(tagged_dimer)
+        for ep in (s_rel.reactant, s_rel.product):
+            assert ep.atom_index("Obr") == 0
+            assert ep.atom_index("Si_atk") == 1
+            assert ep.atom_index("O_term") == 3
+            assert ep.atom_index("Ow") == s_rel.ow_index
+
+        b_rel = bridge_side_hydronium_endpoints(tagged_dimer)
+        for ep in (b_rel.reactant, b_rel.product):
+            assert ep.atom_index("Obr") == 0
+            assert ep.atom_index("Si_atk") == 1
+            assert ep.atom_index("O_term") == 3
+            assert ep.atom_index("Ow") == b_rel.ow_index
+
+    def test_atomic_save_rejects_symlinks_and_handles_concurrency(self, tmp_path):
+        canary = tmp_path / "canary.txt"
+        canary.write_text("UNTOUCHED", encoding="utf-8")
+
+        target = tmp_path / "out.xyz"
+        # Plant predictable PID-style and destination symlinks pointing to canary
+        planted_pid_tmp = tmp_path / f".out.xyz.{os.getpid()}.tmp"
+        planted_pid_tmp.symlink_to(canary)
+        target.symlink_to(canary)
+
+        w = water().with_roles({0: "Ow"})
+        w.save(target)
+        assert canary.read_text(encoding="utf-8") == "UNTOUCHED"
+        assert not target.is_symlink()
+        assert Cluster.load(target).roles == {0: "Ow"}
+
+        frames_target = tmp_path / "frames.xyz"
+        frames_target.symlink_to(canary)
+        dump_xyz_frames([w, replace(w, name="w2")], frames_target)
+        assert canary.read_text(encoding="utf-8") == "UNTOUCHED"
+        assert not frames_target.is_symlink()
+        assert len(load_xyz_frames(frames_target)) == 2
+
+        # Concurrent writers to the same destination never collide or corrupt
+        shared_dest = tmp_path / "concurrent.xyz"
+
+        def _writer(idx: int) -> str:
+            cl = replace(water(), name=f"worker-{idx}").with_roles({0: f"O_{idx}"})
+            cl.save(shared_dest)
+            return f"worker-{idx}"
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            names = set(pool.map(_writer, range(16)))
+        final_cluster = Cluster.load(shared_dest)
+        assert final_cluster.name in names
+        assert not list(tmp_path.glob(".concurrent.xyz.*.tmp"))
+
+    def test_terminal_control_character_rejection_and_sanitization(
+        self, tmp_path, capsys
+    ):
+        malicious_plain = (
+            "3\nspoof\x1b[31mRED\nO 0.0 0.0 0.0\nH 0.96 0.0 0.0\nH -0.24 0.93 0.0\n"
+        )
+        with pytest.raises(ValueError, match="control characters"):
+            Cluster.from_extxyz(malicious_plain)
+
+        malicious_ext = (
+            '3\nProperties=species:S:1:pos:R:3 name="bad\\nname"\n'
+            "O 0.0 0.0 0.0\nH 0.96 0.0 0.0\nH -0.24 0.93 0.0\n"
+        )
+        with pytest.raises(ValueError, match="control characters"):
+            Cluster.from_extxyz(malicious_ext)
+
+        assert sanitize_terminal_text("ok\x1b[2J\r\n") == "ok\\x1b[2J\\x0d\\x0a"
+        in_mem_a = replace(water(), name="a\x1b[31m")
+        in_mem_b = replace(water(), name="b\x07bell")
+        diff_txt = format_cluster_diff(diff_clusters(in_mem_a, in_mem_b))
+        assert "\x1b" not in diff_txt
+        assert "\x07" not in diff_txt
+        assert "\\x1b[31m" in diff_txt
+        assert "\\x07bell" in diff_txt
+
 
 class TestTiersAndRunners:
     def test_resolve_tier_presets_and_custom_strings(self):
@@ -352,22 +453,43 @@ class TestTiersAndRunners:
         assert seen_info == [{"charge": -1, "spin": 2}]
 
     def test_tier_single_point_masks_frozen_atom_forces(self):
-        # Strained H2 where atom 0 is frozen and atom 1 is movable
-        strained = Cluster(
-            name="strained-h2",
-            symbols=["H", "H"],
-            coords=np.array([[0.0, 0.0, 0.0], [1.30, 0.0, 0.0]]),
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class AsymmetricForceCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ) -> None:
+                super().calculate(atoms, properties, system_changes)
+                forces = np.array(
+                    [
+                        [10.0, 0.0, 0.0],  # frozen atom 0 has much larger force
+                        [0.0, 1.5, 0.0],  # movable atom 1
+                        [0.0, 0.0, 0.5],  # movable atom 2
+                    ],
+                    dtype=float,
+                )
+                self.results = {"energy": -3.25, "forces": forces}
+
+        asym_tier = TierSpec.from_ase(
+            "asym-forces", lambda charge, spin, use_gpu: AsymmetricForceCalc()
+        )
+        triatomic = Cluster(
+            name="asym-tri",
+            symbols=["O", "H", "H"],
+            coords=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
             frozen_indices=[0],
         )
-        sp_one_frozen = tier_single_point(strained, _toy_minimum_tier())
-        assert sp_one_frozen.raw_fmax_ev_a > 1.0
-        assert sp_one_frozen.movable_fmax_ev_a == pytest.approx(
-            sp_one_frozen.raw_fmax_ev_a
-        )
-        all_frozen = replace(strained, frozen_indices=[0, 1])
-        sp_all_frozen = tier_single_point(all_frozen, _toy_minimum_tier())
+        sp_mixed = tier_single_point(triatomic, asym_tier)
+        assert sp_mixed.raw_fmax_ev_a == pytest.approx(10.0)
+        assert sp_mixed.movable_fmax_ev_a == pytest.approx(1.5)
+        assert sp_mixed.movable_frms_ev_a == pytest.approx(np.sqrt(1.25))
+
+        all_frozen = replace(triatomic, frozen_indices=[0, 1, 2])
+        sp_all_frozen = tier_single_point(all_frozen, asym_tier)
         assert sp_all_frozen.movable_fmax_ev_a == 0.0
-        assert sp_all_frozen.raw_fmax_ev_a > 1.0
+        assert sp_all_frozen.raw_fmax_ev_a == pytest.approx(10.0)
 
     def test_distance_constraints_and_ase_optimize_scan(self):
         diatomic = Cluster(
@@ -409,7 +531,9 @@ class TestTiersAndRunners:
         assert scan.points[1][1] < scan.points[0][1]
         assert scan.points[1][1] < scan.points[2][1]
 
-    def test_tier_find_ts_ase_seed_delta_and_minimum_rejection(self, monkeypatch):
+    def test_tier_find_ts_ase_seed_delta_and_minimum_rejection(
+        self, monkeypatch, opt_water_cheap
+    ):
         scaffold = np.array([[-2.0, 0.0, 0.0], [-2.0, 2.0, 0.0], [-2.0, 0.0, 2.0]])
         guess = Cluster(
             name="toy-guess",
@@ -437,7 +561,8 @@ class TestTiersAndRunners:
         assert receipt["physical_fmax_ev_a"] < 1e-3
         assert "seed_receipt" in receipt
 
-        # Reject an already force-converged minimum on both ASE and DFT tiers
+        # Reject an already force-converged minimum AND a non-stationary guess
+        # that relaxes onto a minimum (on both ASE and DFT tiers)
         diatomic_min = Cluster(
             name="min-h2",
             symbols=["H", "H"],
@@ -445,6 +570,57 @@ class TestTiersAndRunners:
         )
         with pytest.raises(RuntimeError, match="non-saddle"):
             tier_find_ts(diatomic_min, _toy_minimum_tier(), fmax_ev_a=0.05)
+
+        # When a non-stationary DFT starting guess converges to a force-converged
+        # minimum, tier_find_ts must probe final projected curvature and reject it.
+        from quarry import tiers as tiers_mod
+
+        orig_find_ts = tiers_mod.find_ts
+        monkeypatch.setattr(
+            tiers_mod, "find_ts", lambda cl, settings, **kw: opt_water_cheap
+        )
+        assert tier_single_point(water(), "cheap").movable_fmax_ev_a > 0.20
+        with pytest.raises(RuntimeError, match="non-saddle"):
+            tier_find_ts(water(), "cheap", fmax_ev_a=0.05, max_steps=20)
+        monkeypatch.setattr(tiers_mod, "find_ts", orig_find_ts)
+
+        # Reject active-subspace TS searches when omitted movable spectators stay > fmax
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class SpectatorSaddleCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ) -> None:
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                x, y, z = atoms.positions[3]
+                e = -2.0 * x * x + 3.5 * y * y + 4.0 * z * z
+                forces = np.zeros_like(atoms.positions, dtype=float)
+                forces[2] = [0.45, 0.0, 0.0]  # unrelaxed movable spectator atom 2
+                forces[3] = [4.0 * x, -7.0 * y, -8.0 * z]
+                self.results = {"energy": float(e), "forces": forces}
+
+        spec_tier = TierSpec.from_ase(
+            "spectator-pes", lambda charge, spin, use_gpu: SpectatorSaddleCalc()
+        )
+        unrelaxed_guess = Cluster(
+            name="spectator-guess",
+            symbols=["O", "O", "H", "H"],
+            coords=np.vstack([scaffold[:2], [[0.0, 1.0, 0.0]], [[0.10, 0.05, 0.0]]]),
+            frozen_indices=[0, 1],
+            roles={2: "H_spec", 3: "H_act"},
+        )
+        with pytest.raises(RuntimeError, match="spectator forces"):
+            tier_find_ts(
+                unrelaxed_guess,
+                spec_tier,
+                active=["H_act"],
+                internal=False,
+                fmax_ev_a=0.02,
+                max_steps=40,
+            )
 
         # Verify delta_from delegation when quarry.surrogate is present
         fake_surrogate = types.ModuleType("quarry.surrogate")
@@ -479,13 +655,73 @@ class TestTiersAndRunners:
         assert fd_free.n_imaginary == ref_free.n_imaginary == 0
         assert fd_free.frequencies_cm == pytest.approx(ref_free.frequencies_cm, abs=0.5)
 
-        # Frozen-shell PHVA parity
-        frozen_w = replace(opt_water_cheap, frozen_indices=[0])
+        # Frozen-shell PHVA parity (compare full non-empty arrays, not an empty slice)
+        frozen_w = replace(opt_water_cheap, frozen_indices=[1, 2])
         ref_phva = frequencies(frozen_w, CHEAP)
         fd_phva = tier_frequencies(frozen_w, cheap_ase, step_bohr=1e-3)
-        assert fd_phva.frequencies_cm[3:] == pytest.approx(
-            ref_phva.frequencies_cm[3:], abs=0.5
+        assert ref_phva.frequencies_cm.size == 3
+        assert fd_phva.frequencies_cm.size == 3
+        assert fd_phva.n_imaginary == ref_phva.n_imaginary
+        assert fd_phva.frequencies_cm == pytest.approx(ref_phva.frequencies_cm, abs=0.5)
+
+    def test_dft_tier_optimize_and_scan_forward_fmax_and_check_dispersion(
+        self, monkeypatch
+    ):
+        from pyscf.geomopt import geometric_solver
+
+        from quarry import tiers as tiers_mod
+
+        seen_gmax: list[float] = []
+        orig_kernel = geometric_solver.kernel
+
+        def spy_kernel(method, *args, **kwargs):
+            if "convergence_gmax" in kwargs:
+                seen_gmax.append(float(kwargs["convergence_gmax"]))
+            return orig_kernel(method, *args, **kwargs)
+
+        monkeypatch.setattr(geometric_solver, "kernel", spy_kernel)
+
+        h2_stretched = Cluster(
+            name="h2-dft",
+            symbols=["H", "H"],
+            coords=np.array([[0.0, 0.0, 0.0], [0.90, 0.0, 0.0]]),
+            roles={0: "Ha", 1: "Hb"},
         )
+        tight_fmax = 1e-3
+        opt_h2 = tier_optimize(h2_stretched, "cheap", fmax_ev_a=tight_fmax)
+        sp_opt = tier_single_point(opt_h2, "cheap")
+        assert sp_opt.movable_fmax_ev_a < tight_fmax
+        assert len(seen_gmax) >= 1
+        assert seen_gmax[0] == pytest.approx(
+            tight_fmax * (0.529177210903 / 27.211386245988)
+        )
+
+        seen_gmax.clear()
+        scan_res = tier_scan(
+            water().with_roles({0: "Ow", 1: "Hw1", 2: "Hw2"}),
+            "cheap",
+            atom_i="Ow",
+            atom_j="Hw1",
+            distances_a=[0.98, 1.05],
+            fmax_ev_a=5e-3,
+        )
+        assert len(scan_res.points) == 2
+        assert len(seen_gmax) == 2
+        assert seen_gmax[0] == pytest.approx(5e-3 * (0.529177210903 / 27.211386245988))
+
+        # Dispersion dependency is present on Linux and fails clearly if missing
+        if sys.platform == "linux":
+            assert importlib.util.find_spec("pyscf.dispersion") is not None
+        orig_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *a, **kw: (
+                None if name == "pyscf.dispersion" else orig_find_spec(name, *a, **kw)
+            ),
+        )
+        with pytest.raises(ImportError, match="pyscf-dispersion"):
+            tiers_mod._ensure_dft_dependencies(resolve_tier("fast-dft").dft)  # type: ignore[arg-type]
 
 
 class TestChemicalDiffAndModeAnalysis:
@@ -538,7 +774,37 @@ class TestChemicalDiffAndModeAnalysis:
         report = format_cluster_diff(diff)
         assert "Proton-owner changes:" in report
         assert "H2(H_rel): O0(Ow)" in report
-        assert json.loads(json.dumps(diff.to_dict(), allow_nan=False))["n_atoms"] == 4
+        diff_payload = json.loads(json.dumps(diff.to_dict(), allow_nan=False))
+        assert diff_payload["n_atoms"] == 4
+        assert "formed_hbonds" in diff_payload
+        assert "broken_hbonds" in diff_payload
+
+        # Breaking O0-H2...O1 by pulling O1 away populates broken_hbonds in JSON
+        far_acceptor = replace(
+            start,
+            coords=np.array(
+                [
+                    [0.0, 0.0, 0.0],
+                    [4.50, 0.0, 0.0],
+                    [0.97, 0.0, 0.0],
+                    [-1.63, 0.0, 0.0],
+                ]
+            ),
+            name="far-acceptor",
+        )
+        hb_diff = diff_clusters(start, far_acceptor).to_dict()
+        assert len(hb_diff["broken_hbonds"]) == 1
+        assert hb_diff["broken_hbonds"][0]["donor_index"] == 0
+        assert hb_diff["broken_hbonds"][0]["acceptor_index"] == 1
+        hb_formed_diff = diff_clusters(far_acceptor, start).to_dict()
+        assert len(hb_formed_diff["formed_hbonds"]) == 1
+
+        # Nonzero frozen-shell drift is accurately measured
+        drifted_coords = end.coords.copy()
+        drifted_coords[3, 0] -= 0.125
+        drifted_end = replace(end, coords=drifted_coords)
+        drifted_diff = diff_clusters(start, drifted_end)
+        assert drifted_diff.max_frozen_drift_a == pytest.approx(0.125)
 
         with pytest.raises(ValueError, match="atom count mismatch"):
             diff_clusters(start, water())
@@ -591,6 +857,12 @@ class TestChemicalDiffAndModeAnalysis:
             c, mode, amplitude_a=0.30, n_frames=12, wavenumber_cm=412.5
         )
         assert len(frames) == 12
+        # Frame 0 is at phase=0 (undisplaced); frames 3 (+1) and 9 (-1) move oppositely
+        assert np.allclose(frames[0][0].coords, c.coords, atol=1e-12)
+        pos_delta = frames[3][0].coords - c.coords
+        neg_delta = frames[9][0].coords - c.coords
+        assert np.allclose(pos_delta, -neg_delta, atol=1e-12)
+        assert float(np.linalg.norm(pos_delta)) > 0.25
         # Frozen atom 3 never moves across any animation frame
         for frame_cluster, _ in frames:
             assert np.allclose(frame_cluster.coords[3], c.coords[3])
@@ -640,29 +912,45 @@ class TestQuarryCliEndToEnd:
         assert "Si_atk" in crystal_out["roles"].values()
         assert "Ow" in crystal_out["roles"].values()
 
+        # build water --json without -o emits valid JSON carrying extxyz
+        assert cli.main(["build", "water", "--json"]) == 0
+        stdout_build = json.loads(capsys.readouterr().out)
+        assert stdout_build["path"] is None
+        assert stdout_build["formula"] == "H2O"
+        assert Cluster.from_extxyz(stdout_build["extxyz"]).formula == "H2O"
+
         # build water -> tag roles -> opt -> scan -> diff -> modes
         w_path = tmp_path / "water.xyz"
         assert cli.main(["build", "water", "-o", str(w_path), "--json"]) == 0
         build_out = json.loads(capsys.readouterr().out)
         assert build_out["formula"] == "H2O"
 
-        assert (
-            cli.main(
-                [
-                    "tag",
-                    str(w_path),
-                    "0=Ow",
-                    "1=Hw1",
-                    "2=Hw2",
-                    "--note",
-                    "tagged water",
-                    "--json",
-                ]
-            )
-            == 0
+        # Seed extra Extended-XYZ metadata and verify concurrent quarry tag preserves
+        # both independent updates AND the pre-existing header metadata
+        Cluster.load(w_path).save(
+            w_path, info={"tier": "survey", "energy_hartree": -76.42, "converged": True}
         )
-        tag_out = json.loads(capsys.readouterr().out)
-        assert tag_out["roles"]["0"] == "Ow"
+
+        def _tag_first() -> int:
+            return cli.main(
+                ["tag", str(w_path), "0=Ow", "--note", "tagged water", "--json"]
+            )
+
+        def _tag_second() -> int:
+            return cli.main(["tag", str(w_path), "1=Hw1", "2=Hw2", "--json"])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_tag_first)
+            f2 = pool.submit(_tag_second)
+            assert f1.result() == 0
+            assert f2.result() == 0
+        capsys.readouterr()  # drain concurrent JSON outputs
+        tagged_cluster, preserved = Cluster.load_with_info(w_path)
+        assert tagged_cluster.roles == {0: "Ow", 1: "Hw1", 2: "Hw2"}
+        assert tagged_cluster.note == "tagged water"
+        assert preserved["tier"] == "survey"
+        assert float(preserved["energy_hartree"]) == pytest.approx(-76.42)
+        assert preserved["converged"] is True
 
         assert cli.main(["inspect", str(w_path), "--json"]) == 0
         insp_out = json.loads(capsys.readouterr().out)
@@ -689,6 +977,9 @@ class TestQuarryCliEndToEnd:
             energy(water(), CHEAP), abs=1e-7
         )
         assert log_file.is_file()
+        log_contents = log_file.read_text(encoding="utf-8")
+        assert '"energy_hartree"' in log_contents
+        assert '"tier": "cheap"' in log_contents
 
         opt_path = tmp_path / "water_opt.xyz"
         assert (
@@ -795,10 +1086,219 @@ class TestQuarryCliEndToEnd:
         text_report = capsys.readouterr().out
         assert "1 imaginary" in text_report
         assert anim_path.is_file()
-        assert len(load_xyz_frames(anim_path)) == 9
+        anim_frames = load_xyz_frames(anim_path)
+        assert len(anim_frames) == 9
 
         # Also exercise analyze_imaginary_modes / format_frequency_report directly
         ts_loaded = Cluster.load(ts_path)
+        assert np.allclose(anim_frames[0][0].coords, ts_loaded.coords, atol=1e-10)
+        anim_disps = [
+            float(np.max(np.linalg.norm(fc.coords - ts_loaded.coords, axis=1)))
+            for fc, _ in anim_frames
+        ]
+        expected_peak = 0.35 * float(np.sin(2.0 * np.pi * 2 / 9))
+        assert max(anim_disps) == pytest.approx(expected_peak, abs=1e-5)
+        assert len({round(d, 6) for d in anim_disps}) >= 4
         freq = frequencies(ts_loaded, CHEAP)
         assert len(analyze_imaginary_modes(ts_loaded, freq)) == 1
         assert "Imaginary modes:" in format_frequency_report(ts_loaded, freq)
+
+    def test_cli_scan_rejects_identical_outputs_and_rolls_back_partial_writes(
+        self, tmp_path, monkeypatch
+    ):
+        w_path = tmp_path / "w.xyz"
+        water().with_roles({0: "Ow", 1: "Hw1", 2: "Hw2"}).save(w_path)
+        same_out = tmp_path / "same.xyz"
+        alias_link = tmp_path / "alias_dir"
+        alias_link.symlink_to(tmp_path)
+
+        with pytest.raises(ValueError, match="same file path"):
+            cli.main(
+                [
+                    "scan",
+                    str(w_path),
+                    "Ow",
+                    "Hw1",
+                    "--distances",
+                    "0.96,1.05",
+                    "-o",
+                    str(same_out),
+                    "--crest-out",
+                    str(alias_link / "same.xyz"),
+                    "--tier",
+                    "cheap",
+                ]
+            )
+
+        # Simulate mid-commit failure on the second file (--crest-out) and verify
+        # that a pre-existing --output file is rolled back cleanly.
+        scan_out = tmp_path / "scan_series.xyz"
+        crest_out = tmp_path / "crest_only.xyz"
+        scan_out.write_text("PRIOR_SCAN_CONTENT", encoding="utf-8")
+
+        real_replace = os.replace
+        replace_calls = 0
+
+        def flaky_replace(src, dst):
+            nonlocal replace_calls
+            if Path(dst) == crest_out and not str(src).endswith(".bak.tmp"):
+                raise OSError("simulated disk failure on crest commit")
+            replace_calls += 1
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", flaky_replace)
+        with pytest.raises(OSError, match="simulated disk failure"):
+            cli.main(
+                [
+                    "scan",
+                    str(w_path),
+                    "Ow",
+                    "Hw1",
+                    "--distances",
+                    "0.96,1.05",
+                    "-o",
+                    str(scan_out),
+                    "--crest-out",
+                    str(crest_out),
+                    "--tier",
+                    "cheap",
+                ]
+            )
+        assert replace_calls >= 1
+        assert scan_out.read_text(encoding="utf-8") == "PRIOR_SCAN_CONTENT"
+        assert not crest_out.exists()
+
+    def test_cli_gpu_runtime_cutensor_preload_torch_cap_and_lease_cleanup(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        # 1. preload_cutensor required vs optional failure and success
+        def fail_cdll(path, mode=0):
+            raise OSError("missing libcutensor.so.2")
+
+        monkeypatch.setattr(cli.ctypes, "CDLL", fail_cdll)
+        assert cli.preload_cutensor(required=False) is False
+        with pytest.raises(RuntimeError, match="cuTENSOR"):
+            cli.preload_cutensor(required=True)
+
+        loaded_libs: list[str] = []
+        monkeypatch.setattr(
+            cli.ctypes,
+            "CDLL",
+            lambda path, mode=0: loaded_libs.append(str(path)) or object(),
+        )
+        assert cli.preload_cutensor(required=True) is True
+        assert any("libcutensor.so.2" in p for p in loaded_libs)
+
+        # 2. Lease release when DFT cuTENSOR/CuPy setup fails
+        events: list[str] = []
+
+        class FakeLease:
+            def release(self) -> None:
+                events.append("released")
+
+        monkeypatch.setattr(
+            cli,
+            "acquire_gpu",
+            lambda owner, mem_gb, ttl: (
+                events.append(f"acquired:{owner}:{mem_gb}") or FakeLease()
+            ),
+        )
+        monkeypatch.setattr(cli.ctypes, "CDLL", fail_cdll)
+        with (
+            pytest.raises(RuntimeError, match="cuTENSOR"),
+            cli._gpu_runtime_context(
+                enabled=True,
+                owner="test-dft",
+                gpu_mem_gb=8.0,
+                backend_kinds={"dft"},
+            ),
+        ):
+            events.append("body")
+        assert events == ["acquired:test-dft:8.0", "released"]
+
+        # 3. Successful DFT GPU context applies cuTENSOR + CuPy limit and releases lease
+        events.clear()
+        monkeypatch.setattr(cli.ctypes, "CDLL", lambda path, mode=0: object())
+        monkeypatch.setattr(
+            cli,
+            "apply_cupy_memory_limit",
+            lambda gb: events.append(f"cupy_limit:{gb}"),
+        )
+        with cli._gpu_runtime_context(
+            enabled=True,
+            owner="test-dft-ok",
+            gpu_mem_gb=6.0,
+            backend_kinds={"dft"},
+        ):
+            events.append("dft_body")
+        assert events == [
+            "acquired:test-dft-ok:6.0",
+            "cupy_limit:6.0",
+            "dft_body",
+            "released",
+        ]
+
+        # 4. Torch-only OrbMol --gpu run WITHOUT CuPy or cuTENSOR enforces Torch cap
+        events.clear()
+        monkeypatch.setattr(cli.ctypes, "CDLL", fail_cdll)
+        orig_find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *a, **kw: (
+                None if name == "cupy" else orig_find_spec(name, *a, **kw)
+            ),
+        )
+
+        def fail_if_cupy_called(gb):
+            raise RuntimeError("CuPy is not installed")
+
+        monkeypatch.setattr(cli, "apply_cupy_memory_limit", fail_if_cupy_called)
+
+        torch_fractions: list[tuple[float, int]] = []
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            get_device_properties=lambda idx: types.SimpleNamespace(
+                total_memory=16 * (1024**3)
+            ),
+            set_per_process_memory_fraction=lambda frac, device=0: (
+                torch_fractions.append((frac, device))
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+        from quarry import tiers as tiers_mod
+
+        monkeypatch.setattr(
+            tiers_mod,
+            "make_orbmol_ase_calculator",
+            lambda **kw: make_tier_calculator(_toy_minimum_tier()),
+        )
+        h2_path = tmp_path / "h2_gpu.xyz"
+        Cluster(
+            "h2-gpu",
+            ["H", "H"],
+            np.array([[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]]),
+        ).save(h2_path)
+
+        assert (
+            cli.main(
+                [
+                    "sp",
+                    str(h2_path),
+                    "--tier",
+                    "orbmol",
+                    "--gpu",
+                    "--gpu-mem-gb",
+                    "4.0",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        gpu_sp_out = json.loads(capsys.readouterr().out)
+        assert gpu_sp_out["tier"] == "orbmol"
+        assert torch_fractions == [(pytest.approx(0.25), 0)]
+        assert events == ["acquired:quarry-sp:4.0", "released"]

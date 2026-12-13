@@ -10,9 +10,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import fcntl
+import importlib.util
 import json
+import os
 import sys
 import sysconfig
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -70,26 +74,88 @@ def _optional_log_tee(log_path: str | None) -> Iterator[None]:
         handle.close()
 
 
+def apply_torch_memory_limit(gpu_mem_gb: float) -> None:
+    """Cap per-process Torch CUDA allocations to ``gpu_mem_gb``."""
+    _validate_gpu_mem_gb(gpu_mem_gb)
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(
+            "Torch is required to enforce --gpu-mem-gb on Torch/MLIP GPU tiers"
+        ) from exc
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "--gpu requested for Torch/MLIP tier, "
+            "but torch.cuda.is_available() is False"
+        )
+    device_idx = int(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(device_idx)
+    total_bytes = int(props.total_memory)
+    if total_bytes <= 0:
+        raise RuntimeError("Torch reported non-positive total CUDA device memory")
+    limit_bytes = int(gpu_mem_gb * (1024**3))
+    fraction = min(1.0, max(0.0, limit_bytes / total_bytes))
+    torch.cuda.set_per_process_memory_fraction(fraction, device=device_idx)
+
+
 @contextlib.contextmanager
 def _gpu_runtime_context(
     *,
     enabled: bool,
     owner: str,
     gpu_mem_gb: float,
-    require_cutensor: bool,
+    backend_kinds: set[str] | frozenset[str] = frozenset({"dft"}),
 ) -> Iterator[None]:
     if not enabled:
         yield
         return
     _validate_gpu_mem_gb(gpu_mem_gb)
+    needs_dft = "dft" in backend_kinds
+    needs_orbmol = "orbmol" in backend_kinds
+    needs_ase = "ase" in backend_kinds
     lease = acquire_gpu(owner, gpu_mem_gb, DEFAULT_GPU_TTL_HOURS)
     try:
-        preload_cutensor(required=require_cutensor)
-        with contextlib.suppress(ImportError):
+        preload_cutensor(required=needs_dft)
+        if needs_dft or importlib.util.find_spec("cupy") is not None:
             apply_cupy_memory_limit(gpu_mem_gb)
+
+        if needs_orbmol:
+            apply_torch_memory_limit(gpu_mem_gb)
+        elif needs_ase and importlib.util.find_spec("torch") is not None:
+            import torch
+
+            if torch.cuda.is_available():
+                apply_torch_memory_limit(gpu_mem_gb)
         yield
     finally:
         lease.release()
+
+
+_TAG_LOCK_GUARD = threading.Lock()
+_TAG_PATH_LOCKS: dict[Path, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(target: Path) -> Iterator[None]:
+    """Serialize in-process and cross-process tag updates on ``target``."""
+    resolved = target.expanduser().resolve(strict=False)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.parent / f".{resolved.name}.quarry.lock"
+
+    with _TAG_LOCK_GUARD:
+        thread_lock = _TAG_PATH_LOCKS.setdefault(lock_path, threading.Lock())
+
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    with thread_lock:
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _print_json(payload: dict[str, Any]) -> None:
@@ -172,7 +238,10 @@ def _add_runtime_flags(parser: argparse.ArgumentParser, *, with_gpu: bool) -> No
             "--gpu-mem-gb",
             type=float,
             default=DEFAULT_GPU_MEM_GB,
-            help=f"CuPy device memory limit in GB (default: {DEFAULT_GPU_MEM_GB:g})",
+            help=(
+                "CUDA device memory limit in GB for CuPy/Torch "
+                f"(default: {DEFAULT_GPU_MEM_GB:g})"
+            ),
         )
 
 
@@ -310,6 +379,21 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 f"q={cluster.charge}, 2S={cluster.spin}, "
                 f"frozen={len(cluster.frozen_indices)}, roles: {roles_str})"
             )
+    elif args.json:
+        _print_json(
+            {
+                "path": None,
+                "name": cluster.name,
+                "formula": cluster.formula,
+                "n_atoms": len(cluster.symbols),
+                "charge": cluster.charge,
+                "spin": cluster.spin,
+                "n_frozen": len(cluster.frozen_indices),
+                "roles": {str(k): v for k, v in cluster.roles.items()},
+                "structural_hash": cluster.structural_hash(),
+                "extxyz": cluster.to_extxyz(),
+            }
+        )
     else:
         print(cluster.to_extxyz())
     return 0
@@ -320,32 +404,46 @@ def _cmd_tag(args: argparse.Namespace) -> int:
 
     from quarry.clusters import Cluster
 
-    cluster = Cluster.load(args.input)
-    updates: dict[str, Any] = {}
-    if args.name is not None:
-        updates["name"] = args.name
-    if args.charge is not None:
-        updates["charge"] = args.charge
-    if args.spin is not None:
-        if args.spin < 0:
-            raise ValueError("--spin must be non-negative")
-        updates["spin"] = args.spin
-    if args.freeze is not None:
-        updates["frozen_indices"] = _parse_index_csv(args.freeze)
-    if args.note is not None:
-        updates["note"] = args.note
-    if updates:
-        cluster = replace(cluster, **updates)
-    if args.role:
-        cluster = cluster.with_roles(
-            _parse_role_assignments(args.role),
-            replace_existing=args.clear_roles,
-        )
-    elif args.clear_roles:
-        cluster = cluster.with_roles({}, replace_existing=True)
+    in_path = Path(args.input)
+    out_path = Path(args.output) if args.output else in_path
+    parsed_roles = _parse_role_assignments(args.role) if args.role else None
+    parsed_freeze = _parse_index_csv(args.freeze) if args.freeze is not None else None
+    if args.spin is not None and args.spin < 0:
+        raise ValueError("--spin must be non-negative")
 
-    out_path = Path(args.output) if args.output else Path(args.input)
-    cluster.save(out_path)
+    lock_targets = sorted(
+        {
+            in_path.expanduser().resolve(strict=False),
+            out_path.expanduser().resolve(strict=False),
+        },
+        key=str,
+    )
+    with contextlib.ExitStack() as stack:
+        for target in lock_targets:
+            stack.enter_context(_exclusive_file_lock(target))
+        cluster, preserved_info = Cluster.load_with_info(in_path)
+        updates: dict[str, Any] = {}
+        if args.name is not None:
+            updates["name"] = args.name
+        if args.charge is not None:
+            updates["charge"] = args.charge
+        if args.spin is not None:
+            updates["spin"] = args.spin
+        if parsed_freeze is not None:
+            updates["frozen_indices"] = parsed_freeze
+        if args.note is not None:
+            updates["note"] = args.note
+        if updates:
+            cluster = replace(cluster, **updates)
+        if parsed_roles is not None:
+            cluster = cluster.with_roles(
+                parsed_roles,
+                replace_existing=args.clear_roles,
+            )
+        elif args.clear_roles:
+            cluster = cluster.with_roles({}, replace_existing=True)
+
+        cluster.save(out_path, info=preserved_info or None)
     if args.json:
         _print_json(
             {
@@ -371,7 +469,7 @@ def _cmd_tag(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    from quarry.clusters import Cluster
+    from quarry.clusters import Cluster, sanitize_terminal_text
     from quarry.inspect import detect_covalent_bonds, detect_hbonds, proton_owners
 
     cluster = Cluster.load(args.input)
@@ -414,7 +512,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         )
         return 0
 
-    print(f"Cluster: {cluster.name} ({cluster.formula}, {len(cluster.symbols)} atoms)")
+    safe_name = sanitize_terminal_text(cluster.name)
+    print(f"Cluster: {safe_name} ({cluster.formula}, {len(cluster.symbols)} atoms)")
     print(
         f"  State: q={cluster.charge}, 2S={cluster.spin} | "
         f"Movable: {n_movable}, Frozen: {len(set(cluster.frozen_indices))}"
@@ -453,7 +552,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_sp(args: argparse.Namespace) -> int:
-    from quarry.clusters import Cluster
+    from quarry.clusters import Cluster, sanitize_terminal_text
     from quarry.tiers import resolve_tier, tier_single_point
 
     cluster = Cluster.load(args.input)
@@ -464,7 +563,7 @@ def _cmd_sp(args: argparse.Namespace) -> int:
             enabled=args.gpu,
             owner="quarry-sp",
             gpu_mem_gb=args.gpu_mem_gb,
-            require_cutensor=(spec.kind == "dft"),
+            backend_kinds={spec.kind},
         ),
     ):
         summary = tier_single_point(cluster, spec, use_gpu=args.gpu)
@@ -482,8 +581,9 @@ def _cmd_sp(args: argparse.Namespace) -> int:
             }
         )
     else:
+        safe_name = sanitize_terminal_text(cluster.name)
         print(
-            f"[{summary.tier_name}] {cluster.name}: "
+            f"[{summary.tier_name}] {safe_name}: "
             f"E = {summary.energy_hartree:.8f} Eh ({summary.energy_ev:.6f} eV) | "
             f"movable fmax = {summary.movable_fmax_ev_a:.4f} eV/A "
             f"(rms {summary.movable_frms_ev_a:.4f} eV/A)"
@@ -503,7 +603,7 @@ def _cmd_opt(args: argparse.Namespace) -> int:
             enabled=args.gpu,
             owner="quarry-opt",
             gpu_mem_gb=args.gpu_mem_gb,
-            require_cutensor=(spec.kind == "dft"),
+            backend_kinds={spec.kind},
         ),
     ):
         relaxed = tier_optimize(
@@ -565,8 +665,16 @@ def _resolve_scan_grid(args: argparse.Namespace) -> list[float]:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    from quarry.clusters import Cluster, dump_xyz_frames
+    from quarry.clusters import Cluster, _atomic_write_batch, dump_xyz_frames
     from quarry.tiers import resolve_tier, tier_scan
+
+    if args.output and args.crest_out:
+        out_resolved = Path(args.output).expanduser().resolve(strict=False)
+        crest_resolved = Path(args.crest_out).expanduser().resolve(strict=False)
+        if out_resolved == crest_resolved:
+            raise ValueError(
+                "--output and --crest-out must not resolve to the same file path"
+            )
 
     cluster = Cluster.load(args.input)
     grid = _resolve_scan_grid(args)
@@ -578,7 +686,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             enabled=args.gpu,
             owner="quarry-scan",
             gpu_mem_gb=args.gpu_mem_gb,
-            require_cutensor=(spec.kind == "dft"),
+            backend_kinds={spec.kind},
         ),
     ):
         summary = tier_scan(
@@ -593,6 +701,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             max_steps=args.steps,
         )
 
+    pending_writes: list[tuple[Path, str]] = []
     if args.output:
         frames = [
             (
@@ -608,19 +717,25 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 summary.points, summary.relative_kj_mol, strict=True
             )
         ]
-        dump_xyz_frames(frames, args.output)
+        pending_writes.append((Path(args.output), dump_xyz_frames(frames)))
 
     if args.crest_out:
-        summary.crest.save(
-            args.crest_out,
-            info={
-                "tier": summary.tier_name,
-                "crest_r_a": summary.crest_distance_a,
-                "energy_hartree": summary.points[summary.peak_index][1],
-                "rel_kj_mol": summary.crest_barrier_kj_mol,
-                "interior_crest": summary.has_interior_crest,
-            },
+        crest_payload = (
+            summary.crest.to_extxyz(
+                info={
+                    "tier": summary.tier_name,
+                    "crest_r_a": summary.crest_distance_a,
+                    "energy_hartree": summary.points[summary.peak_index][1],
+                    "rel_kj_mol": summary.crest_barrier_kj_mol,
+                    "interior_crest": summary.has_interior_crest,
+                }
+            )
+            + "\n"
         )
+        pending_writes.append((Path(args.crest_out), crest_payload))
+
+    if pending_writes:
+        _atomic_write_batch(pending_writes)
 
     if args.json:
         _print_json(
@@ -703,17 +818,11 @@ def _cmd_ts(args: argparse.Namespace) -> int:
         internal_opt = False
 
     spec = resolve_tier(args.tier, use_gpu=args.gpu)
-    need_cutensor = (
-        spec.kind == "dft"
-        or (
-            args.delta is not None
-            and resolve_tier(args.delta, use_gpu=args.gpu).kind == "dft"
-        )
-        or (
-            args.seed_tier is not None
-            and resolve_tier(args.seed_tier, use_gpu=args.gpu).kind == "dft"
-        )
-    )
+    ts_backends = {spec.kind}
+    if args.delta is not None:
+        ts_backends.add(resolve_tier(args.delta, use_gpu=args.gpu).kind)
+    if args.seed_tier is not None:
+        ts_backends.add(resolve_tier(args.seed_tier, use_gpu=args.gpu).kind)
 
     freq = None
     with (
@@ -722,7 +831,7 @@ def _cmd_ts(args: argparse.Namespace) -> int:
             enabled=args.gpu,
             owner="quarry-ts",
             gpu_mem_gb=args.gpu_mem_gb,
-            require_cutensor=need_cutensor,
+            backend_kinds=ts_backends,
         ),
     ):
         ts_cluster, receipt = tier_find_ts(
@@ -784,7 +893,7 @@ def _cmd_ts(args: argparse.Namespace) -> int:
 
 
 def _cmd_modes(args: argparse.Namespace) -> int:
-    from quarry.clusters import Cluster, dump_xyz_frames
+    from quarry.clusters import Cluster, dump_xyz_frames, sanitize_terminal_text
     from quarry.inspect import (
         analyze_imaginary_modes,
         format_frequency_report,
@@ -801,7 +910,7 @@ def _cmd_modes(args: argparse.Namespace) -> int:
             enabled=args.gpu,
             owner="quarry-modes",
             gpu_mem_gb=args.gpu_mem_gb,
-            require_cutensor=(spec.kind == "dft"),
+            backend_kinds={spec.kind},
         ),
     ):
         freq = tier_frequencies(
@@ -817,7 +926,8 @@ def _cmd_modes(args: argparse.Namespace) -> int:
     if args.anim_out:
         if freq.n_imaginary == 0:
             raise RuntimeError(
-                f"{cluster.name} has 0 imaginary modes; cannot export --anim-out"
+                f"{sanitize_terminal_text(cluster.name)} has 0 imaginary modes; "
+                "cannot export --anim-out"
             )
         modes_desc = (
             list(reversed(freq.imaginary_modes))

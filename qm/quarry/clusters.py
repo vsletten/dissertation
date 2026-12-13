@@ -16,6 +16,8 @@ import hashlib
 import math
 import os
 import re
+import stat
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -45,6 +47,133 @@ _ELEMENT_SYMBOL_RE = re.compile(r"^[A-Z][a-z]?$")
 _RESERVED_EXTXYZ_KEYS = frozenset(
     {"Properties", "name", "charge", "spin", "site_family", "note"}
 )
+_INTERNAL_EXTRA_KEYS = frozenset({"_default_name"})
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Escape ASCII/C1 control bytes so untrusted labels cannot spoof terminal text."""
+    out: list[str] = []
+    for ch in str(text):
+        code = ord(ch)
+        if code < 32 or 0x7F <= code <= 0x9F:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def _atomic_write_batch(items: list[tuple[Path, str]]) -> list[Path]:
+    """Atomically stage and commit one or more text files without following symlinks.
+
+    Each target is written to a unique ``mkstemp`` temporary file (``O_CREAT |
+    O_EXCL``) in its destination directory so concurrent writers never collide
+    and planted symlinks are never followed. When multiple files are committed
+    together, pre-existing targets are snapshotted so any mid-commit failure
+    rolls back cleanly without leaving partial outputs.
+    """
+    if not items:
+        return []
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None]] = []
+    committed: list[tuple[Path, Path | None]] = []
+
+    try:
+        for dest, payload in items:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            existing_mode: int | None = None
+            try:
+                st = os.lstat(dest)
+                if stat.S_ISREG(st.st_mode):
+                    existing_mode = stat.S_IMODE(st.st_mode)
+            except FileNotFoundError:
+                existing_mode = None
+
+            fd, tmp_str = tempfile.mkstemp(
+                prefix=f".{dest.name}.",
+                suffix=".tmp",
+                dir=dest.parent,
+            )
+            tmp_path = Path(tmp_str)
+            try:
+                if existing_mode is not None:
+                    os.fchmod(fd, existing_mode)
+                else:
+                    umask = os.umask(0)
+                    os.umask(umask)
+                    os.fchmod(fd, 0o666 & ~umask)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            staged.append((dest, tmp_path))
+
+        if len(staged) > 1:
+            for dest, _ in staged:
+                try:
+                    st = os.lstat(dest)
+                except FileNotFoundError:
+                    backups.append((dest, None))
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    bfd, bstr = tempfile.mkstemp(
+                        prefix=f".{dest.name}.bak.",
+                        suffix=".tmp",
+                        dir=dest.parent,
+                    )
+                    os.close(bfd)
+                    bpath = Path(bstr)
+                    bpath.write_bytes(dest.read_bytes())
+                    backups.append((dest, bpath))
+                elif stat.S_ISLNK(st.st_mode):
+                    bfd, bstr = tempfile.mkstemp(
+                        prefix=f".{dest.name}.bak.",
+                        suffix=".tmp",
+                        dir=dest.parent,
+                    )
+                    os.close(bfd)
+                    bpath = Path(bstr)
+                    bpath.unlink()
+                    os.symlink(os.readlink(dest), bpath)
+                    backups.append((dest, bpath))
+                else:
+                    backups.append((dest, None))
+        else:
+            backups = [(staged[0][0], None)]
+
+        for (dest, tmp_path), (_, bpath) in zip(staged, backups, strict=True):
+            os.replace(tmp_path, dest)
+            committed.append((dest, bpath))
+    except BaseException:
+        for dest, bpath in reversed(committed):
+            try:
+                if bpath is not None and (bpath.exists() or bpath.is_symlink()):
+                    os.replace(bpath, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for _, tmp_path in staged:
+            tmp_path.unlink(missing_ok=True)
+        for _, bpath in backups:
+            if bpath is not None:
+                bpath.unlink(missing_ok=True)
+        raise
+    else:
+        for _, bpath in backups:
+            if bpath is not None:
+                bpath.unlink(missing_ok=True)
+        return [dest for dest, _ in staged]
+
+
+def _atomic_write_text(dest: Path, payload: str) -> Path:
+    return _atomic_write_batch([(dest, payload)])[0]
 
 
 def _validate_role_name(role: str) -> str:
@@ -75,9 +204,10 @@ def _quote_extxyz_value(value: str | int | float | bool) -> str:
     return f'"{escaped}"'
 
 
-def _parse_extxyz_header(line: str) -> dict[str, str]:
-    """Parse ``key=value`` pairs from an ASE-compatible Extended-XYZ header line."""
+def _parse_extxyz_header_with_quotes(line: str) -> tuple[dict[str, str], set[str]]:
+    """Parse ``key=value`` pairs from an Extended-XYZ header and track quoted keys."""
     out: dict[str, str] = {}
+    quoted_keys: set[str] = set()
     n = len(line)
     idx = 0
     while idx < n:
@@ -95,6 +225,7 @@ def _parse_extxyz_header(line: str) -> dict[str, str]:
             raise ValueError(f"duplicate Extended-XYZ header key '{key}'")
         idx = eq + 1
         if idx < n and line[idx] == '"':
+            quoted_keys.add(key)
             idx += 1
             chars: list[str] = []
             closed = False
@@ -137,7 +268,31 @@ def _parse_extxyz_header(line: str) -> dict[str, str]:
             if idx == start:
                 raise ValueError(f"missing value for Extended-XYZ key '{key}'")
             out[key] = line[start:idx]
+    return out, quoted_keys
+
+
+def _parse_extxyz_header(line: str) -> dict[str, str]:
+    """Parse ``key=value`` pairs from an ASE-compatible Extended-XYZ header line."""
+    out, _ = _parse_extxyz_header_with_quotes(line)
     return out
+
+
+def _coerce_unquoted_extxyz_scalar(token: str) -> str | int | float | bool:
+    if token == "T":
+        return True
+    if token == "F":
+        return False
+    try:
+        return int(token)
+    except ValueError:
+        pass
+    try:
+        val = float(token)
+        if math.isfinite(val):
+            return val
+    except ValueError:
+        pass
+    return token
 
 
 def _is_extxyz_comment(comment: str) -> bool:
@@ -348,27 +503,41 @@ class Cluster:
     ) -> Path:
         """Atomically write this cluster as an Extended-XYZ file."""
         dest = Path(path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
         payload = self.to_extxyz(info=info) + "\n"
-        tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
-        try:
-            tmp.write_text(payload, encoding="utf-8")
-            tmp.replace(dest)
-        finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-        return dest
+        return _atomic_write_text(dest, payload)
+
+    @classmethod
+    def load_with_info(
+        cls, path: str | Path, *, name: str | None = None
+    ) -> tuple[Cluster, dict[str, str | int | float | bool]]:
+        """Load a single-frame XYZ/Extended-XYZ file and non-reserved header info."""
+        src = Path(path)
+        text = src.read_text(encoding="utf-8")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        quoted_keys: set[str] = set()
+        if len(lines) >= 2 and _is_extxyz_comment(lines[1]):
+            _, quoted_keys = _parse_extxyz_header_with_quotes(lines[1])
+        cluster, raw_extra = cls.from_extxyz_with_info(text)
+        is_default = raw_extra.get("_default_name") == "1"
+        if name is not None:
+            cluster = replace(cluster, name=name)
+        elif is_default:
+            cluster = replace(cluster, name=src.stem)
+        typed_info: dict[str, str | int | float | bool] = {}
+        for key, raw_val in raw_extra.items():
+            if key in _RESERVED_EXTXYZ_KEYS or key in _INTERNAL_EXTRA_KEYS:
+                continue
+            typed_info[key] = (
+                raw_val
+                if key in quoted_keys
+                else _coerce_unquoted_extxyz_scalar(raw_val)
+            )
+        return cluster, typed_info
 
     @classmethod
     def load(cls, path: str | Path, *, name: str | None = None) -> Cluster:
         """Load a single-frame Extended-XYZ or plain XYZ file."""
-        src = Path(path)
-        text = src.read_text(encoding="utf-8")
-        cluster, extra = cls.from_extxyz_with_info(text)
-        if name is not None:
-            return replace(cluster, name=name)
-        if extra.get("_default_name") == "1":
-            return replace(cluster, name=src.stem)
+        cluster, _ = cls.load_with_info(path, name=name)
         return cluster
 
     def to_pyscf_atom(self) -> str:
@@ -411,6 +580,10 @@ def _parse_single_frame(
         stripped_comment = comment.strip()
         extra: dict[str, str] = {}
         if stripped_comment:
+            if _has_control_chars(stripped_comment):
+                raise ValueError(
+                    "XYZ structure comment/name contains terminal control characters"
+                )
             frame_name = stripped_comment
         else:
             frame_name = "cluster"
@@ -504,6 +677,10 @@ def _parse_single_frame(
 
     extra = {k: v for k, v in header.items() if k not in _RESERVED_EXTXYZ_KEYS}
     if "name" in header and header["name"]:
+        if _has_control_chars(header["name"]):
+            raise ValueError(
+                "Extended-XYZ structure name contains terminal control characters"
+            )
         frame_name = header["name"]
     else:
         frame_name = "cluster"
@@ -588,15 +765,7 @@ def dump_xyz_frames(
         raise ValueError("dump_xyz_frames requires at least one frame")
     payload = "\n".join(blocks) + "\n"
     if path is not None:
-        dest = Path(path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
-        try:
-            tmp.write_text(payload, encoding="utf-8")
-            tmp.replace(dest)
-        finally:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
+        _atomic_write_text(Path(path), payload)
     return payload
 
 
@@ -1273,6 +1442,7 @@ def protonated_bridge_complex(
             f"the residual H2O is the attacker in {n_water} explicit waters"
             f"{family_note}"
         ),
+        roles=dict(complex_.roles),
     )
 
 
@@ -1346,6 +1516,7 @@ def concerted_acid_relay_endpoints(
         frozen_indices=list(template.frozen_indices),
         site_family=template.site_family,
         note="intact unprotonated bridge; H3O+ -> solvent relay -> Obr",
+        roles=dict(template.roles),
     )
 
     product_coords = (
@@ -1448,6 +1619,7 @@ def concerted_acid_relay_endpoints(
         frozen_indices=list(template.frozen_indices),
         site_family=template.site_family,
         note="hydrolyzed product; hydronium proton delivered to Obr during attack",
+        roles=dict(template.roles),
     )
     return ConcertedRelayEndpoints(
         reactant=reactant,
@@ -1557,6 +1729,20 @@ def separated_acid_relay_endpoints(
         spectator_position - 0.5 * (donor_position + attacker_position),
     )
 
+    sep_roles = dict(dimer.roles)
+    used_role_names = set(sep_roles.values())
+    for r_idx, r_name in (
+        (attacker_oxygen, "Ow"),
+        (attacker_oxygen + 1, "Hw1"),
+        (attacker_oxygen + 2, "Hw2"),
+        (donor_oxygen, "O_donor"),
+        (relay_oxygen, "O_relay"),
+        (spectator_oxygen, "O_spec"),
+    ):
+        if r_idx not in sep_roles and r_name not in used_role_names:
+            sep_roles[r_idx] = r_name
+            used_role_names.add(r_name)
+
     reactant = Cluster(
         name=f"{dimer.name}+{SEPARATED_ACID_FAMILY}-reactant",
         symbols=list(a1e.reactant.symbols),
@@ -1569,6 +1755,7 @@ def separated_acid_relay_endpoints(
             "intact unprotonated bridge; H3O+ donor -> H2O relay -> Obr; "
             "distinct neutral H2O attacks Si"
         ),
+        roles=dict(sep_roles),
     )
 
     product_coords = coords.copy()
@@ -1669,6 +1856,7 @@ def separated_acid_relay_endpoints(
             "hydrolyzed product; neutral attacker remains Si-bound while "
             "the donor/relay wire protonates Obr"
         ),
+        roles=dict(sep_roles),
     )
     return SeparatedRelayEndpoints(
         reactant=reactant,
@@ -1753,6 +1941,7 @@ def bridge_side_hydronium_endpoints(
             "intact bridge; bridge-side H3O+ carries migrated physical H; "
             "distinct neutral H2O attacks Si"
         ),
+        roles=dict(a1f.reactant.roles),
     )
 
     # A1f already built the exact collision-safe atom-matched product selected
@@ -1773,6 +1962,7 @@ def bridge_side_hydronium_endpoints(
             "migrated H remains on neutral water, and the distinct attacker "
             "remains Si-bound"
         ),
+        roles=dict(a1f.product.roles),
     )
     return BridgeSideHydroniumEndpoints(
         reactant=reactant,

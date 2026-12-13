@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from quarry.clusters import Cluster
+from quarry.clusters import Cluster, sanitize_terminal_text
 from quarry.pipeline import BOHR_TO_ANGSTROM, FrequencyResult
 
 _HBOND_ELEMENTS = frozenset({"O", "N", "F"})
@@ -285,6 +285,34 @@ class ClusterDiff:
                 }
                 for b in self.broken_bonds
             ],
+            "formed_hbonds": [
+                {
+                    "donor_index": hb.donor_index,
+                    "h_index": hb.h_index,
+                    "acceptor_index": hb.acceptor_index,
+                    "donor_label": hb.donor_label,
+                    "h_label": hb.h_label,
+                    "acceptor_label": hb.acceptor_label,
+                    "h_acceptor_a": hb.h_acceptor_a,
+                    "donor_acceptor_a": hb.donor_acceptor_a,
+                    "angle_deg": hb.angle_deg,
+                }
+                for hb in self.formed_hbonds
+            ],
+            "broken_hbonds": [
+                {
+                    "donor_index": hb.donor_index,
+                    "h_index": hb.h_index,
+                    "acceptor_index": hb.acceptor_index,
+                    "donor_label": hb.donor_label,
+                    "h_label": hb.h_label,
+                    "acceptor_label": hb.acceptor_label,
+                    "h_acceptor_a": hb.h_acceptor_a,
+                    "donor_acceptor_a": hb.donor_acceptor_a,
+                    "angle_deg": hb.angle_deg,
+                }
+                for hb in self.broken_hbonds
+            ],
             "proton_transfers": [
                 {
                     "h_index": p.h_index,
@@ -463,8 +491,10 @@ def diff_clusters(
 
 def format_cluster_diff(diff: ClusterDiff) -> str:
     """Format a :class:`ClusterDiff` into a compact human-readable report."""
+    safe_a = sanitize_terminal_text(diff.name_a)
+    safe_b = sanitize_terminal_text(diff.name_b)
     lines = [
-        f"Diff: {diff.name_a} -> {diff.name_b} ({diff.n_atoms} atoms)",
+        f"Diff: {safe_a} -> {safe_b} ({diff.n_atoms} atoms)",
         (
             f"  Movable RMSD: {diff.movable_rmsd_a:.4f} A | "
             f"Max disp: {diff.max_movable_disp_a:.4f} A"
@@ -686,8 +716,9 @@ def format_frequency_report(
 ) -> str:
     """Format imaginary-mode decompositions and lowest real harmonic frequencies."""
     mode_tag = "PHVA (frozen shell)" if cluster.frozen_indices else "Full harmonic"
+    safe_name = sanitize_terminal_text(cluster.name)
     lines = [
-        f"Frequencies for {cluster.name} [{mode_tag}]: "
+        f"Frequencies for {safe_name} [{mode_tag}]: "
         f"{freq.n_imaginary} imaginary, {freq.frequencies_cm.size} real",
         f"  Electronic energy: {freq.electronic_hartree:.8f} Eh",
     ]
