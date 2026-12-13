@@ -164,6 +164,73 @@ class TestAseAdapter:
         assert calc.warm_starts == 1
         assert calc.warm_start_fallbacks == 1
 
+    def test_warm_start_falls_back_to_cold_if_scf_raises_and_is_thread_safe(
+        self, monkeypatch
+    ):
+        import concurrent.futures
+
+        from ase import Atoms
+
+        import quarry.ts as ts_mod
+
+        w = water()
+        calls: list[bool] = []
+
+        class FakeGrad:
+            def kernel(self):
+                return np.zeros((3, 3))
+
+        class RaisingWarmScf:
+            def __init__(self):
+                self.converged = False
+
+            def kernel(self, dm0=None):
+                calls.append(dm0 is not None)
+                if dm0 is not None:
+                    raise RuntimeError("warm guess failed")
+                self.converged = True
+                return -75.0
+
+            def make_rdm1(self):
+                return np.eye(7)
+
+        monkeypatch.setattr(ts_mod, "build_mol", lambda cluster, settings: object())
+        monkeypatch.setattr(ts_mod, "_make_scf", lambda mol, settings: RaisingWarmScf())
+        monkeypatch.setattr(ts_mod, "_gradient_method", lambda mf, settings: FakeGrad())
+
+        atoms = Atoms(symbols=w.symbols, positions=w.coords.copy())
+        calc = ts_mod.make_ase_calculator(CHEAP, w.charge, w.spin)
+        atoms.calc = calc
+        _ = atoms.get_forces()
+        atoms.positions[1, 0] += 0.01
+        _ = atoms.get_forces()
+        assert calls == [False, True, False]
+        assert calc.warm_starts == 1
+        assert calc.warm_start_fallbacks == 1
+
+        # Concurrent evaluations on a shared real calculator serialize cleanly
+        monkeypatch.undo()
+        shared_calc = ts_mod.make_ase_calculator(CHEAP, w.charge, w.spin)
+
+        def eval_shifted(shift: float) -> float:
+            a = Atoms(symbols=w.symbols, positions=w.coords.copy())
+            a.positions[1, 0] += shift
+            with shared_calc._lock:
+                a.calc = shared_calc
+                return float(a.get_potential_energy())
+
+        shifts = [0.0, 0.05, 0.12, 0.20]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            got_energies = list(pool.map(eval_shifted, shifts))
+
+        for shift, got_e in zip(shifts, got_energies, strict=True):
+            ref_a = Atoms(symbols=w.symbols, positions=w.coords.copy())
+            ref_a.positions[1, 0] += shift
+            ref_a.calc = ts_mod.make_ase_calculator(
+                CHEAP, w.charge, w.spin, warm_start=False
+            )
+            assert got_e == pytest.approx(ref_a.get_potential_energy(), abs=1e-7)
+
     def test_cartesian_trust_region_is_flat_bottomed_and_fail_closed(self):
         from ase import Atoms
         from ase.calculators.calculator import Calculator, all_changes
@@ -909,23 +976,63 @@ class TestConstraints:
     def test_constrained_scan_reuses_converged_energy_without_extra_scf(
         self, monkeypatch
     ):
+        from pyscf.scf import hf as pyscf_hf
+
         import quarry.ts as ts_mod
 
         w = optimize(water(), CHEAP)
+        make_scf_calls = 0
+        post_opt_kernel_calls = 0
         fallback_calls = 0
+        in_geometric = False
+        real_make_scf = ts_mod._make_scf
         real_solve = ts_mod._solve_scf_warm_or_cold
+        real_scf_kernel = pyscf_hf.SCF.kernel
+        real_geom_opt = None
+
+        def spy_make_scf(mol, settings):
+            nonlocal make_scf_calls
+            make_scf_calls += 1
+            return real_make_scf(mol, settings)
+
+        def spy_scf_kernel(self_mf, *args, **kwargs):
+            nonlocal post_opt_kernel_calls
+            if not in_geometric:
+                post_opt_kernel_calls += 1
+            return real_scf_kernel(self_mf, *args, **kwargs)
 
         def spy_solve(*args, **kwargs):
             nonlocal fallback_calls
             fallback_calls += 1
             return real_solve(*args, **kwargs)
 
+        import pyscf.geomopt.geometric_solver as geom_solver
+
+        real_geom_opt = geom_solver.optimize
+
+        def spy_geom_opt(*args, **kwargs):
+            nonlocal in_geometric
+            in_geometric = True
+            try:
+                return real_geom_opt(*args, **kwargs)
+            finally:
+                in_geometric = False
+
+        monkeypatch.setattr(ts_mod, "_make_scf", spy_make_scf)
+        monkeypatch.setattr(pyscf_hf.SCF, "kernel", spy_scf_kernel)
+        monkeypatch.setattr(geom_solver, "optimize", spy_geom_opt)
         monkeypatch.setattr(ts_mod, "_solve_scf_warm_or_cold", spy_solve)
+        distances = [1.10, 1.25]
         scan = ts_mod.constrained_scan(
-            w, CHEAP, atom_i=0, atom_j=1, distances_a=[1.10, 1.25]
+            w, CHEAP, atom_i=0, atom_j=1, distances_a=distances
         )
 
+        # Exactly one SCF object is constructed per scan point (for geomeTRIC),
+        # and zero SCF kernels run outside geometric_optimize.
+        assert make_scf_calls == len(distances)
+        assert post_opt_kernel_calls == 0
         assert fallback_calls == 0
+        monkeypatch.undo()
         for _r, e_scan, cl in scan:
             assert e_scan == pytest.approx(energy(cl, CHEAP), abs=1e-8)
 

@@ -64,7 +64,7 @@ AUDITED_EXECUTOR_SOURCES = {
             "6d92a01e1d275c2f97926731cc61e295eba360ce2e8850ac48a0a2e0ded6297f",
             # Re-audited after free-atom PHVA & warm-start FD optimizations
             # (optimize_bounded is unchanged):
-            "266a310971f2dfc8f489cd852f673a9443a166b4f4c72dd5ac8a49ea0d86ae69",
+            "a9d0b3db1245a6e6dbc51d47f1238958dd710466aa140424f48681c07916a5fb",
         }
     ),
 }

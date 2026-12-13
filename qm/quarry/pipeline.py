@@ -308,10 +308,14 @@ def _solve_scf_warm_or_cold(
 
     mf = _build_mf()
     if dm0 is not None:
-        e = mf.kernel(dm0=dm0)
-        if mf.converged:
-            return mf, float(e)
-        mf = _build_mf()
+        try:
+            e = mf.kernel(dm0=dm0)
+        except Exception:
+            mf = _build_mf()
+        else:
+            if mf.converged:
+                return mf, float(e)
+            mf = _build_mf()
     e = mf.kernel()
     if not mf.converged:
         raise RuntimeError(f"SCF did not converge for {cluster.name}")
@@ -709,6 +713,17 @@ def _is_gpu_hessian_contiguity_assertion(err: AssertionError) -> bool:
     return False
 
 
+class _GpuHessianMemoryError(RuntimeError):
+    """Raised when GPU free memory cannot hold even a single-atom CPSCF block."""
+
+
+def _is_gpu_hessian_memory_error(err: BaseException) -> bool:
+    if isinstance(err, _GpuHessianMemoryError | MemoryError):
+        return True
+    cls = type(err)
+    return cls.__name__ == "OutOfMemoryError" and "cupy" in cls.__module__.lower()
+
+
 def _embed_partial_hessian(
     n_atoms: int, free: list[int], sub_hess: np.ndarray
 ) -> np.ndarray:
@@ -783,17 +798,22 @@ def _gpu_free_block_hessian(
     cp.get_default_memory_pool().free_all_blocks()
 
     avail_mem = get_avail_mem()
-    blksize = int(
+    raw_blksize = int(
         min(
             avail_mem * 0.5 / (8 * 3 * (nao * nocc * 3 + nao * nao)),
             avail_mem * 0.5 / (8 * nao * nao * 3 * 3),
         )
     )
-    if blksize < ALIGNED**2:
-        raise RuntimeError("GPU memory insufficient for solving CPHF equations")
-    blksize = (blksize // (ALIGNED**2)) * (ALIGNED**2)
-
+    if raw_blksize < 1:
+        raise _GpuHessianMemoryError(
+            "GPU memory insufficient for solving CPHF equations"
+        )
     nf = len(free)
+    if raw_blksize >= ALIGNED**2:
+        blksize = (raw_blksize // (ALIGNED**2)) * (ALIGNED**2)
+    else:
+        blksize = min(nf, raw_blksize)
+
     mo1s = np.zeros((nf, 3, nmo, nocc))
     e1s = np.zeros((nf, 3, nocc, nocc))
     aoslices = mol.aoslice_by_atom()
@@ -921,11 +941,26 @@ def _scf_hessian(cluster: Cluster, settings: DftSettings) -> tuple[Any, float, A
         raise RuntimeError(f"SCF did not converge for {cluster.name}")
     try:
         return mf, float(e), _compute_hessian(mf, cluster, settings)
-    except AssertionError as gpu_error:
-        if not settings.use_gpu or not _is_gpu_hessian_contiguity_assertion(gpu_error):
+    except (AssertionError, RuntimeError, MemoryError) as gpu_error:
+        recoverable = settings.use_gpu and (
+            (
+                isinstance(gpu_error, AssertionError)
+                and _is_gpu_hessian_contiguity_assertion(gpu_error)
+            )
+            or _is_gpu_hessian_memory_error(gpu_error)
+        )
+        if not recoverable:
             raise
+        if _is_gpu_hessian_memory_error(gpu_error):
+            try:
+                import cupy as cp
+
+                cp.get_default_memory_pool().free_all_blocks()
+            except Exception:
+                pass
         warnings.warn(
-            "GPU4PySCF Hessian assertion; retrying this Hessian on CPU",
+            f"GPU4PySCF Hessian fallback ({type(gpu_error).__name__}); "
+            "retrying this Hessian on CPU",
             RuntimeWarning,
             stacklevel=2,
         )

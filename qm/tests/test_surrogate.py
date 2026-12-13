@@ -165,6 +165,44 @@ class TestDeltaGP:
         with pytest.raises(ValueError, match="grad_noise"):
             DeltaGPHyperparams(grad_noise=float("nan"))
 
+    def test_failed_refit_rolls_back_observation_and_windowing_bounds_fit(self):
+        gp = DeltaGP(
+            dim=3,
+            hyperparams=DeltaGPHyperparams(
+                lengthscale=0.8,
+                signal_std=1.0,
+                energy_noise=0.0,
+                grad_noise=0.0,
+            ),
+            tune_lengthscale=False,
+        )
+        x0 = np.array([0.1, 0.2, 0.3])
+        g0 = np.array([0.4, -0.2, 0.1])
+        gp.add_observation(x0, -1.0, g0)
+        assert gp.n_obs == 1
+
+        # Exact duplicate observation with zero noise makes K singular -> rollback!
+        with pytest.raises(RuntimeError, match="Cholesky"):
+            gp.add_observation(x0, -1.0, g0)
+        assert gp.n_obs == 1
+        pred = gp.predict(x0 + np.array([0.05, 0.0, 0.0]), with_std=True)
+        assert np.isfinite(pred["energy"])
+        assert np.isfinite(pred["energy_std"])
+        assert np.all(np.isfinite(pred["force_std"]))
+
+        # Windowed DeltaGP caps fitted matrix observations while remaining accurate
+        windowed = DeltaGP(dim=3, max_observations=3, tune_every=3)
+        for k in range(6):
+            xk = np.array([0.1 * k, -0.05 * k, 0.02 * k])
+            windowed.add_observation(xk, float(np.sum(xk**2)), 2.0 * xk)
+        assert windowed.n_obs == 6
+        assert windowed._X is not None and len(windowed._X) == 3
+        pw = windowed.predict(
+            np.array([0.45, -0.22, 0.09]), with_std=True, with_hessian=True
+        )
+        assert pw["hessian"].shape == (3, 3)
+        assert pw["force_std"].shape == (3,)
+
 
 class TestDeltaSurrogateCalculator:
     def test_conservative_forces_and_frozen_masking(self):
@@ -385,6 +423,203 @@ class TestFindTsDeltaSynthetic:
                 CHEAP_HF,
                 target_calculator=NanCalc(),
                 max_dft_calls=3,
+            )
+
+    def test_rejects_force_converged_minimum_at_initial_geometry(self):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        class BowlMinCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                x, y, z = atoms.positions[3]
+                e = 2.5 * x * x + 3.0 * y * y + 4.0 * z * z
+                forces = np.zeros_like(atoms.positions, dtype=float)
+                forces[3] = [-5.0 * x, -6.0 * y, -8.0 * z]
+                self.results = {"energy": float(e), "forces": forces}
+
+        minimum = Cluster(
+            name="toy-minimum",
+            symbols=["O", "O", "O", "H"],
+            coords=np.array(
+                [
+                    [-2.0, 0.0, 0.0],
+                    [-2.0, 2.0, 0.0],
+                    [-2.0, 0.0, 2.0],
+                    [0.0, 0.0, 0.0],
+                ]
+            ),
+            frozen_indices=[0, 1, 2],
+        )
+        with pytest.raises(RuntimeError, match="not a first-order saddle"):
+            find_ts_delta(
+                minimum,
+                CHEAP_HF,
+                target_calculator=BowlMinCalc(),
+                internal=False,
+                fmax_ev_a=0.02,
+                max_dft_calls=10,
+            )
+
+    def test_active_indices_preserves_temporary_freezes_on_returned_cluster(self):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        # Atom 3 is the active saddle coordinate; atom 4 is an omitted spectator
+        # experiencing a large nonzero force that was frozen during the search.
+        class ActivePlusSpectatorCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                x, y, z = atoms.positions[3]
+                sx = atoms.positions[4, 0]
+                e = -2.0 * x * x + 3.5 * y * y + 4.0 * z * z + 5.0 * sx
+                forces = np.zeros_like(atoms.positions, dtype=float)
+                forces[3] = [4.0 * x, -7.0 * y, -8.0 * z]
+                forces[4] = [-5.0, 0.0, 0.0]  # large force on spectator atom 4
+                self.results = {"energy": float(e), "forces": forces}
+
+        start = Cluster(
+            name="active-subspace",
+            symbols=["O", "O", "O", "H", "H"],
+            coords=np.array(
+                [
+                    [-2.0, 0.0, 0.0],
+                    [-2.0, 2.0, 0.0],
+                    [-2.0, 0.0, 2.0],
+                    [0.12, -0.08, 0.05],
+                    [2.0, 0.0, 0.0],
+                ]
+            ),
+            frozen_indices=[0, 1, 2],
+        )
+        mode = np.array([[0.0, 0.0, 0.0]] * 3 + [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        ts_sub, receipt = find_ts_delta(
+            start,
+            CHEAP_HF,
+            target_calculator=ActivePlusSpectatorCalc(),
+            active_indices=[3],
+            initial_mode=mode,
+            internal=False,
+            fmax_ev_a=1e-3,
+            max_dft_calls=12,
+        )
+        # Returned cluster preserves atom 4 in frozen_indices so no movable atom
+        # in ts_sub exceeds fmax_ev_a.
+        assert ts_sub.frozen_indices == [0, 1, 2, 4]
+        assert receipt["active_subspace_frozen"] is True
+        assert receipt["physical_fmax_ev_a"] < 1e-3
+        assert receipt["unmasked_movable_fmax_ev_a"] >= 5.0
+
+    def test_dft_never_evaluates_outside_trust_radius_and_propagates_calc_assertions(
+        self,
+    ):
+        from ase.calculators.calculator import Calculator, all_changes
+
+        evaluated_positions: list[np.ndarray] = []
+        target, _ = self._analytic_saddle_calcs()
+
+        class RecordingTarget(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                evaluated_positions.append(atoms.positions.copy())
+                target.calculate(atoms, properties, system_changes)
+                self.results = dict(target.results)
+
+        # Far-shifted baseline whose saddle at x = +0.90 sits well outside
+        # trust_radius = 0.06, tempting inner Sella to converge outside the ball.
+        class FarBaseline(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                x, y, z = atoms.positions[3]
+                xs = x - 0.90
+                e = -2.0 * xs * xs + 3.5 * y * y + 4.0 * z * z
+                forces = np.zeros_like(atoms.positions, dtype=float)
+                forces[3] = [4.0 * xs, -7.0 * y, -8.0 * z]
+                self.results = {"energy": float(e), "forces": forces}
+
+        start = Cluster(
+            name="trust-clamp",
+            symbols=["O", "O", "O", "H"],
+            coords=np.array(
+                [
+                    [-2.0, 0.0, 0.0],
+                    [-2.0, 2.0, 0.0],
+                    [-2.0, 0.0, 2.0],
+                    [0.22, 0.10, -0.05],
+                ]
+            ),
+            frozen_indices=[0, 1, 2],
+        )
+        fixed_r = 0.08
+        mode = np.array([[0.0, 0.0, 0.0]] * 3 + [[1.0, 0.0, 0.0]])
+        _, _ = find_ts_delta(
+            start,
+            CHEAP_HF,
+            baseline_calculator=FarBaseline(),
+            target_calculator=RecordingTarget(),
+            initial_mode=mode,
+            internal=False,
+            initial_trust_radius_a=fixed_r,
+            min_trust_radius_a=fixed_r,
+            max_trust_radius_a=fixed_r,
+            fmax_ev_a=1e-3,
+            max_dft_calls=15,
+        )
+        for k in range(1, len(evaluated_positions)):
+            min_dist = min(
+                float(np.linalg.norm(evaluated_positions[k][3] - prev[3]))
+                for prev in evaluated_positions[:k]
+            )
+            assert min_dist <= fixed_r + 1e-6
+
+        # Unrelated AssertionError from baseline calculator must propagate, NOT
+        # be swallowed as surrogate_converged.
+        class AssertingBaseline(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ):
+                super().calculate(atoms, properties, system_changes)
+                assert atoms is not None
+                self.calls += 1
+                if self.calls > 1:
+                    raise AssertionError("calculator invariant broken")
+                self.results = {
+                    "energy": 0.0,
+                    "forces": np.zeros_like(atoms.positions, dtype=float),
+                }
+
+        with pytest.raises(AssertionError, match="calculator invariant broken"):
+            find_ts_delta(
+                start,
+                CHEAP_HF,
+                baseline_calculator=AssertingBaseline(),
+                target_calculator=target,
+                internal=False,
+                max_dft_calls=5,
             )
 
 

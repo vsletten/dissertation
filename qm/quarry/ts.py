@@ -13,6 +13,7 @@ Gonzalez--Schlegel integrator.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -58,8 +59,10 @@ def make_ase_calculator(
     When ``warm_start`` is True (default), each consecutive evaluation within
     the displacement guard reuses the previously converged SCF density matrix
     ``dm0`` (stored on host memory to avoid GPU pool retention). If a
-    warm-started SCF does not converge, it transparently retries from a cold
-    MINAO guess before raising.
+    warm-started SCF raises or does not converge, it transparently retries from
+    a cold MINAO guess before raising. Calculator instances are intended for
+    single-job trajectories and serialize concurrent ``calculate()`` calls with
+    an internal lock so cached ``dm0`` and ``results`` never interleave.
     """
     from ase.calculators.calculator import Calculator, all_changes
 
@@ -68,6 +71,7 @@ def make_ase_calculator(
 
         def __init__(self):
             super().__init__()
+            self._lock = threading.RLock()
             self._last_coords: np.ndarray | None = None
             self._last_symbols: list[str] | None = None
             self._last_dm: np.ndarray | None = None
@@ -96,43 +100,49 @@ def make_ase_calculator(
         def calculate(
             self, atoms=None, properties=("energy",), system_changes=all_changes
         ):
-            super().calculate(atoms, properties, system_changes)
-            symbols = list(atoms.symbols)
-            coords = atoms.positions.copy()
-            cluster = Cluster(
-                name="ase-eval",
-                symbols=symbols,
-                coords=coords,
-                charge=charge,
-                spin=spin,
-            )
-            dm0 = self._eligible_dm0(symbols, coords)
-            mf = _make_scf(build_mol(cluster, settings), settings)
-            self.scf_calls += 1
-            if dm0 is not None:
-                self.warm_starts += 1
-                e = mf.kernel(dm0=dm0)
-                if not mf.converged:
-                    self.warm_start_fallbacks += 1
-                    mf = _make_scf(build_mol(cluster, settings), settings)
-                    self.scf_calls += 1
+            with self._lock:
+                super().calculate(atoms, properties, system_changes)
+                symbols = list(atoms.symbols)
+                coords = atoms.positions.copy()
+                cluster = Cluster(
+                    name="ase-eval",
+                    symbols=symbols,
+                    coords=coords,
+                    charge=charge,
+                    spin=spin,
+                )
+                dm0 = self._eligible_dm0(symbols, coords)
+                mf = _make_scf(build_mol(cluster, settings), settings)
+                self.scf_calls += 1
+                if dm0 is not None:
+                    self.warm_starts += 1
+                    try:
+                        e = mf.kernel(dm0=dm0)
+                        warm_ok = bool(mf.converged)
+                    except Exception:
+                        e = None
+                        warm_ok = False
+                    if not warm_ok:
+                        self.warm_start_fallbacks += 1
+                        mf = _make_scf(build_mol(cluster, settings), settings)
+                        self.scf_calls += 1
+                        e = mf.kernel()
+                else:
                     e = mf.kernel()
-            else:
-                e = mf.kernel()
-            if not mf.converged:
-                raise RuntimeError("SCF did not converge during ASE evaluation")
-            if warm_start:
-                self._last_dm = _to_host_dm(mf.make_rdm1())
-                self._last_coords = coords.copy()
-                self._last_symbols = symbols
-            grad = _gradient_method(mf, settings).kernel()
-            if hasattr(grad, "get"):  # cupy -> numpy when running on GPU
-                grad = grad.get()
-            grad = np.asarray(grad)
-            self.results = {
-                "energy": float(e) * HARTREE_TO_EV,
-                "forces": -grad * (HARTREE_TO_EV / BOHR_TO_ANGSTROM),
-            }
+                if not mf.converged:
+                    raise RuntimeError("SCF did not converge during ASE evaluation")
+                if warm_start:
+                    self._last_dm = _to_host_dm(mf.make_rdm1())
+                    self._last_coords = coords.copy()
+                    self._last_symbols = symbols
+                grad = _gradient_method(mf, settings).kernel()
+                if hasattr(grad, "get"):  # cupy -> numpy when running on GPU
+                    grad = grad.get()
+                grad = np.asarray(grad)
+                self.results = {
+                    "energy": float(e) * HARTREE_TO_EV,
+                    "forces": -grad * (HARTREE_TO_EV / BOHR_TO_ANGSTROM),
+                }
 
     return PyscfCalculator()
 

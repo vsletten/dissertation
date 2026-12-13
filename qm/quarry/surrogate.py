@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -121,9 +122,18 @@ class DeltaGP:
         hyperparams: DeltaGPHyperparams | None = None,
         tune_lengthscale: bool = True,
         lengthscale_grid: tuple[float, ...] = _DEFAULT_LENGTHSCALE_GRID,
+        max_observations: int | None = None,
+        max_matrix_dim: int = 2400,
+        tune_every: int = 3,
     ) -> None:
         if dim <= 0:
             raise ValueError("DeltaGP dimension must be positive")
+        if max_observations is not None and max_observations < 2:
+            raise ValueError("max_observations must be at least 2")
+        if max_matrix_dim < 2 * (1 + dim):
+            max_matrix_dim = 2 * (1 + dim)
+        if tune_every < 1:
+            raise ValueError("tune_every must be at least 1")
         self.dim = int(dim)
         self._base_hyperparams = hyperparams or DeltaGPHyperparams()
         self.hyperparams = self._base_hyperparams
@@ -131,6 +141,14 @@ class DeltaGP:
         self.lengthscale_grid = tuple(float(v) for v in lengthscale_grid)
         if not self.lengthscale_grid or any(v <= 0.0 for v in self.lengthscale_grid):
             raise ValueError("lengthscale_grid must contain positive floats")
+        dim_cap = max(2, max_matrix_dim // (1 + self.dim))
+        self.max_observations = (
+            min(int(max_observations), dim_cap)
+            if max_observations is not None
+            else dim_cap
+        )
+        self.tune_every = int(tune_every)
+        self._last_tuned_obs_count: int = 0
 
         self._xs: list[np.ndarray] = []
         self._es: list[float] = []
@@ -139,9 +157,9 @@ class DeltaGP:
         # Fitted state
         self._mu0: float = 0.0
         self._cho: tuple[np.ndarray, bool] | None = None
-        self._alpha_e: np.ndarray | None = None  # (M,)
-        self._alpha_g: np.ndarray | None = None  # (M, D)
-        self._X: np.ndarray | None = None  # (M, D)
+        self._alpha_e: np.ndarray | None = None  # (M_fit,)
+        self._alpha_g: np.ndarray | None = None  # (M_fit, D)
+        self._X: np.ndarray | None = None  # (M_fit, D)
 
     @property
     def n_obs(self) -> int:
@@ -173,7 +191,13 @@ class DeltaGP:
         self._es.append(float(delta_e))
         self._gs.append(g_vec.copy())
         if refit:
-            self.fit()
+            try:
+                self.fit()
+            except BaseException:
+                self._xs.pop()
+                self._es.pop()
+                self._gs.pop()
+                raise
 
     def _build_kernel_matrix(
         self,
@@ -183,55 +207,52 @@ class DeltaGP:
         energy_noise: float,
         grad_noise: float,
     ) -> np.ndarray:
-        """Assemble the full ``M*(1+D) x M*(1+D)`` energy+gradient covariance."""
+        """Assemble the ``M*(1+D) x M*(1+D)`` energy+gradient covariance."""
         m, d = X.shape
         b = 1 + d
         inv_l2 = 1.0 / (lengthscale * lengthscale)
         sf2 = signal_std * signal_std
+
+        diffs = X[:, None, :] - X[None, :, :]  # (M, M, D)
+        r2 = np.sum(diffs * diffs, axis=-1)  # (M, M)
+        k_mat = sf2 * np.exp(-0.5 * r2 * inv_l2)  # (M, M)
+        k_inv_l2 = k_mat * inv_l2
+
+        blocks = np.empty((m, b, m, b), dtype=float)
+        blocks[:, 0, :, 0] = k_mat
+        # d/dx_j k(x_i, x_j) = +(k / l^2) (x_i - x_j)
+        blocks[:, 0, :, 1:] = k_inv_l2[:, :, None] * diffs
+        # d/dx_i k(x_i, x_j) = -(k / l^2) (x_i - x_j)
+        blocks[:, 1:, :, 0] = -np.swapaxes(blocks[:, 0, :, 1:], 1, 2)
+        # d^2/(dx_i dx_j) k = (k / l^2) (I - diff diff^T / l^2)
         eye_d = np.eye(d, dtype=float)
+        outer_diffs = diffs[:, :, :, None] * diffs[:, :, None, :]  # (M, M, D, D)
+        blocks[:, 1:, :, 1:] = np.swapaxes(
+            k_inv_l2[:, :, None, None]
+            * (eye_d[None, None, :, :] - inv_l2 * outer_diffs),
+            1,
+            2,
+        )
 
-        K = np.empty((m * b, m * b), dtype=float)
-        for i in range(m):
-            ri = slice(i * b, (i + 1) * b)
-            for j in range(i, m):
-                rj = slice(j * b, (j + 1) * b)
-                diff = X[i] - X[j]
-                r2 = float(np.dot(diff, diff))
-                k = sf2 * math.exp(-0.5 * r2 * inv_l2)
-                k_inv_l2 = k * inv_l2
-
-                block = np.empty((b, b), dtype=float)
-                block[0, 0] = k
-                # d/dx_j k(x_i, x_j) = +(k / l^2) (x_i - x_j)
-                block[0, 1:] = k_inv_l2 * diff
-                # d/dx_i k(x_i, x_j) = -(k / l^2) (x_i - x_j)
-                block[1:, 0] = -k_inv_l2 * diff
-                # d^2/(dx_i dx_j) k = (k / l^2) (I - diff diff^T / l^2)
-                block[1:, 1:] = k_inv_l2 * (eye_d - inv_l2 * np.outer(diff, diff))
-
-                K[ri, rj] = block
-                if i != j:
-                    K[rj, ri] = block.T
-
-        # Add observation noise / diagonal jitter
+        K = blocks.reshape(m * b, m * b)
         e_var = energy_noise * energy_noise
         g_var = grad_noise * grad_noise
-        for i in range(m):
-            base = i * b
-            K[base, base] += e_var
-            idx = np.arange(base + 1, base + b)
-            K[idx, idx] += g_var
+        diag_noise = np.full(m * b, g_var, dtype=float)
+        diag_noise[::b] = e_var
+        K[np.diag_indices(m * b)] += diag_noise
         return K
 
-    def _pack_targets(self) -> tuple[np.ndarray, float]:
-        m = len(self._xs)
+    def _pack_targets(
+        self, es: list[float], gs: list[np.ndarray]
+    ) -> tuple[np.ndarray, float]:
+        m = len(es)
         b = 1 + self.dim
-        mu0 = float(np.mean(self._es))
+        mu0 = float(np.mean(es))
         y = np.empty(m * b, dtype=float)
         for i in range(m):
             base = i * b
-            y[base] = self._es[i] - mu0
-            y[base + 1 : base + b] = self._gs[i]
+            y[base] = es[i] - mu0
+            y[base + 1 : base + b] = gs[i]
         return y, mu0
 
     def _fit_for_params(
@@ -242,16 +263,26 @@ class DeltaGP:
         signal_std: float,
     ) -> tuple[tuple[np.ndarray, bool], np.ndarray, float]:
         """Cholesky factorize and compute exact log marginal likelihood."""
-        hp = self.hyperparams
+        hp = self._base_hyperparams
+        e_noise = hp.energy_noise
+        g_noise = hp.grad_noise
         jitter_scale = 1.0
         cho = None
-        for _ in range(6):
+        for attempt in range(6):
+            # When explicit noise is zero, only inject tiny rescue jitter after
+            # the exact noiseless factorization fails (and never if exact
+            # duplicate points exist at zero noise).
+            if attempt == 0 or (e_noise > 0.0 and g_noise > 0.0):
+                cur_e_noise = e_noise * jitter_scale
+                cur_g_noise = g_noise * jitter_scale
+            else:
+                break
             K = self._build_kernel_matrix(
                 X,
                 lengthscale=lengthscale,
                 signal_std=signal_std,
-                energy_noise=hp.energy_noise * jitter_scale,
-                grad_noise=hp.grad_noise * jitter_scale,
+                energy_noise=cur_e_noise,
+                grad_noise=cur_g_noise,
             )
             try:
                 cho = cho_factor(K, lower=True, check_finite=False)
@@ -267,39 +298,58 @@ class DeltaGP:
         return cho, alpha, lml
 
     def fit(self) -> None:
-        """Fit (and optionally empirical-Bayes tune) the residual GP."""
+        """Fit (and periodically empirical-Bayes tune) the active residual GP window."""
         if not self._xs:
             self._cho = None
             self._alpha_e = None
             self._alpha_g = None
             self._X = None
+            self._last_tuned_obs_count = 0
             return
 
-        X = np.vstack(self._xs)
-        y, mu0 = self._pack_targets()
+        win = slice(-self.max_observations, None)
+        xs_win = self._xs[win]
+        es_win = self._es[win]
+        gs_win = self._gs[win]
+
+        X = np.vstack(xs_win)
+        y, mu0 = self._pack_targets(es_win, gs_win)
         hp = self._base_hyperparams
 
-        # Estimate a sensible signal scale from observed residual gradients & energies.
-        grad_rms = float(np.sqrt(np.mean(np.concatenate(self._gs) ** 2)))
-        e_span = (
-            float(np.max(self._es) - np.min(self._es)) if len(self._es) > 1 else 0.0
+        grad_rms = float(np.sqrt(np.mean(np.concatenate(gs_win) ** 2)))
+        e_span = float(np.max(es_win) - np.min(es_win)) if len(es_win) > 1 else 0.0
+        active_l = (
+            self.hyperparams.lengthscale
+            if self._last_tuned_obs_count > 0
+            else hp.lengthscale
         )
         default_sf = max(
-            1e-3, min(50.0, max(hp.signal_std, e_span, grad_rms * hp.lengthscale))
+            1e-3, min(50.0, max(hp.signal_std, e_span, grad_rms * active_l))
         )
 
-        best_l = hp.lengthscale
-        best_sf = default_sf
+        best_l = active_l
+        best_sf = (
+            self.hyperparams.signal_std
+            if self._last_tuned_obs_count > 0
+            else default_sf
+        )
         best_cho, best_alpha, best_lml = self._fit_for_params(X, y, best_l, best_sf)
 
-        # Tune lengthscale + signal_std once >= 3 distinct points exist.
-        if self.tune_lengthscale and len(self._xs) >= 3:
+        total_obs = len(self._xs)
+        should_tune = (
+            self.tune_lengthscale
+            and len(xs_win) >= 3
+            and (
+                self._last_tuned_obs_count == 0
+                or (total_obs - self._last_tuned_obs_count) >= self.tune_every
+            )
+        )
+        if should_tune:
             candidates = tuple(dict.fromkeys((hp.lengthscale, *self.lengthscale_grid)))
             for cand_l in candidates:
-                # Probe correlation fit to get closed-form MLE signal_std.
                 sf_probe = max(1e-3, min(50.0, max(e_span, grad_rms * cand_l)))
                 try:
-                    cho_u, alpha_u, _ = self._fit_for_params(X, y, cand_l, sf_probe)
+                    _, alpha_u, _ = self._fit_for_params(X, y, cand_l, sf_probe)
                 except RuntimeError:
                     continue
                 quad = float(np.dot(y, alpha_u))
@@ -315,15 +365,15 @@ class DeltaGP:
                     best_sf = cand_sf
                     best_cho = cho_c
                     best_alpha = alpha_c
+            self._last_tuned_obs_count = total_obs
 
+        m = len(xs_win)
+        b = 1 + self.dim
+        reshaped = best_alpha.reshape(m, b)
         self.hyperparams = replace(hp, lengthscale=best_l, signal_std=best_sf)
         self._mu0 = mu0
         self._X = X
         self._cho = best_cho
-
-        m = len(self._xs)
-        b = 1 + self.dim
-        reshaped = best_alpha.reshape(m, b)
         self._alpha_e = reshaped[:, 0].copy()
         self._alpha_g = reshaped[:, 1:].copy()
 
@@ -371,11 +421,12 @@ class DeltaGP:
 
         result: dict[str, Any] = {"energy": pred_e, "gradient": pred_g}
 
+        m_fit = len(self._X)
         if with_hessian:
             d = self.dim
             hess = np.zeros((d, d), dtype=float)
             eye_d = np.eye(d, dtype=float)
-            for m in range(len(self._xs)):
+            for m in range(m_fit):
                 km = float(k_inv_l2[m])
                 cm = float(c[m])
                 dm = diffs[m]
@@ -388,14 +439,14 @@ class DeltaGP:
             result["hessian"] = 0.5 * (hess + hess.T)
 
         if with_std:
-            assert self._cho is not None
+            if self._cho is None:
+                raise RuntimeError("DeltaGP Cholesky factor is unavailable")
             L = self._cho[0]
-            m_obs = len(self._xs)
             d = self.dim
             b = 1 + d
-            # Energy cross-covariance k_* (M*b,)
-            k_star_e = np.empty(m_obs * b, dtype=float)
-            for i in range(m_obs):
+            # Energy cross-covariance k_* (M_fit*b,)
+            k_star_e = np.empty(m_fit * b, dtype=float)
+            for i in range(m_fit):
                 base = i * b
                 k_star_e[base] = k[i]
                 k_star_e[base + 1 : base + b] = k_inv_l2[i] * diffs[i]
@@ -403,10 +454,10 @@ class DeltaGP:
             e_var = max(0.0, sf2 - float(np.dot(v_e, v_e)))
             result["energy_std"] = math.sqrt(e_var)
 
-            # Force/gradient cross-covariance K_{*g} (M*b, D)
-            K_star_g = np.empty((m_obs * b, d), dtype=float)
+            # Force/gradient cross-covariance K_{*g} (M_fit*b, D)
+            K_star_g = np.empty((m_fit * b, d), dtype=float)
             eye_d = np.eye(d, dtype=float)
-            for i in range(m_obs):
+            for i in range(m_fit):
                 base = i * b
                 diff = diffs[i]
                 ki = float(k_inv_l2[i])
@@ -430,15 +481,21 @@ def make_zero_baseline_calculator():
     class ZeroBaselineCalculator(Calculator):
         implemented_properties = ["energy", "forces"]
 
+        def __init__(self) -> None:
+            super().__init__()
+            self._lock = threading.RLock()
+
         def calculate(
             self, atoms=None, properties=("energy",), system_changes=all_changes
         ):
-            super().calculate(atoms, properties, system_changes)
-            assert atoms is not None
-            self.results = {
-                "energy": 0.0,
-                "forces": np.zeros_like(atoms.positions, dtype=float),
-            }
+            with self._lock:
+                super().calculate(atoms, properties, system_changes)
+                if atoms is None:
+                    raise ValueError("ZeroBaselineCalculator requires Atoms")
+                self.results = {
+                    "energy": 0.0,
+                    "forces": np.zeros_like(atoms.positions, dtype=float),
+                }
 
     return ZeroBaselineCalculator()
 
@@ -503,6 +560,7 @@ def make_orbmol_calculator(
 
         def __init__(self) -> None:
             super().__init__()
+            self._lock = threading.RLock()
             self.eval_calls = 0
             self.model_name = model
             self.device = resolved_device
@@ -510,18 +568,20 @@ def make_orbmol_calculator(
         def calculate(
             self, atoms=None, properties=("energy",), system_changes=all_changes
         ):
-            super().calculate(atoms, properties, system_changes)
-            assert atoms is not None
-            work = atoms.copy()
-            work.info["charge"] = int(charge)
-            work.info["spin"] = multiplicity
-            work.pbc = False
-            inner.calculate(work, ("energy", "forces"), all_changes)
-            self.eval_calls += 1
-            self.results = {
-                "energy": float(np.asarray(inner.results["energy"]).reshape(-1)[0]),
-                "forces": np.asarray(inner.results["forces"], dtype=float).copy(),
-            }
+            with self._lock:
+                super().calculate(atoms, properties, system_changes)
+                if atoms is None:
+                    raise ValueError("QuarryOrbMolCalculator requires Atoms")
+                work = atoms.copy()
+                work.info["charge"] = int(charge)
+                work.info["spin"] = multiplicity
+                work.pbc = False
+                inner.calculate(work, ("energy", "forces"), all_changes)
+                self.eval_calls += 1
+                self.results = {
+                    "energy": float(np.asarray(inner.results["energy"]).reshape(-1)[0]),
+                    "forces": np.asarray(inner.results["forces"], dtype=float).copy(),
+                }
 
     return QuarryOrbMolCalculator()
 
@@ -544,6 +604,7 @@ def make_delta_surrogate_calculator(
 
         def __init__(self) -> None:
             super().__init__()
+            self._lock = threading.RLock()
             self.eval_calls = 0
             self.last_energy_std = 0.0
             self.last_max_force_std = 0.0
@@ -551,34 +612,178 @@ def make_delta_surrogate_calculator(
         def calculate(
             self, atoms=None, properties=("energy",), system_changes=all_changes
         ):
-            super().calculate(atoms, properties, system_changes)
-            assert atoms is not None
-            baseline_calculator.calculate(atoms, ("energy", "forces"), all_changes)
-            base_e = float(baseline_calculator.results["energy"])
-            base_f = np.asarray(baseline_calculator.results["forces"], dtype=float)
+            with self._lock:
+                super().calculate(atoms, properties, system_changes)
+                if atoms is None:
+                    raise ValueError("DeltaSurrogateCalculator requires Atoms")
+                base_e, base_f = _eval_calculator_atomic(baseline_calculator, atoms)
 
-            x = atoms.positions[movable].reshape(-1)
-            pred = delta_gp.predict(x, with_std=True)
-            delta_e = float(pred["energy"])
-            delta_g = np.asarray(pred["gradient"], dtype=float).reshape(-1, 3)
+                x = atoms.positions[movable].reshape(-1)
+                pred = delta_gp.predict(x, with_std=True)
+                delta_e = float(pred["energy"])
+                delta_g = np.asarray(pred["gradient"], dtype=float).reshape(-1, 3)
 
-            forces = base_f.copy()
-            forces[movable] -= delta_g  # F_target = F_base - grad(Delta E)
-            if frozen.size:
-                forces[frozen] = 0.0
+                forces = base_f.copy()
+                forces[movable] -= delta_g  # F_target = F_base - grad(Delta E)
+                if frozen.size:
+                    forces[frozen] = 0.0
 
-            self.eval_calls += 1
-            self.last_energy_std = float(pred["energy_std"])
-            f_std = np.asarray(pred["force_std"], dtype=float).reshape(-1, 3)
-            self.last_max_force_std = (
-                float(np.max(np.linalg.norm(f_std, axis=1))) if f_std.size else 0.0
-            )
-            self.results = {
-                "energy": base_e + delta_e,
-                "forces": forces,
-            }
+                self.eval_calls += 1
+                self.last_energy_std = float(pred["energy_std"])
+                f_std = np.asarray(pred["force_std"], dtype=float).reshape(-1, 3)
+                self.last_max_force_std = (
+                    float(np.max(np.linalg.norm(f_std, axis=1))) if f_std.size else 0.0
+                )
+                self.results = {
+                    "energy": base_e + delta_e,
+                    "forces": forces,
+                }
 
     return DeltaSurrogateCalculator()
+
+
+_CALC_LOCKS: dict[int, threading.RLock] = {}
+_CALC_LOCKS_GUARD = threading.Lock()
+
+
+def _calculator_lock(calc: Any) -> threading.RLock:
+    lock = getattr(calc, "_lock", None)
+    if lock is not None:
+        return lock
+    key = id(calc)
+    with _CALC_LOCKS_GUARD:
+        if key not in _CALC_LOCKS:
+            _CALC_LOCKS[key] = threading.RLock()
+        return _CALC_LOCKS[key]
+
+
+def _eval_calculator_atomic(calc: Any, atoms: Any) -> tuple[float, np.ndarray]:
+    """Serialize calculator execution and result readout as one critical section."""
+    from ase.calculators.calculator import all_changes
+
+    with _calculator_lock(calc):
+        calc.calculate(atoms, ("energy", "forces"), all_changes)
+        energy_val = float(calc.results["energy"])
+        forces_val = np.asarray(calc.results["forces"], dtype=float).copy()
+    return energy_val, forces_val
+
+
+def _is_sella_zero_step_assertion(err: AssertionError) -> bool:
+    """True only when Sella itself asserts on a zero-norm RestrictedAtomicStep."""
+    tb = err.__traceback__
+    last_tb = None
+    while tb is not None:
+        last_tb = tb
+        tb = tb.tb_next
+    if last_tb is None:
+        return False
+    filename = last_tb.tb_frame.f_code.co_filename.replace("\\", "/").lower()
+    return "/sella/" in filename or filename.endswith("sella.py")
+
+
+def _in_trust_region(
+    coords: np.ndarray,
+    *,
+    history: list[np.ndarray],
+    anchor: np.ndarray,
+    movable: list[int],
+    trust_radius: float,
+    outer_disp_cap: float,
+) -> bool:
+    nearest = min(_max_atom_disp(coords, prev, movable) for prev in history)
+    anchor_disp = _max_atom_disp(coords, anchor, movable)
+    return nearest <= trust_radius + 1e-12 and anchor_disp <= outer_disp_cap + 1e-12
+
+
+def _clamp_to_trust_region(
+    start_in_bounds: np.ndarray,
+    candidate: np.ndarray,
+    *,
+    history: list[np.ndarray],
+    anchor: np.ndarray,
+    movable: list[int],
+    trust_radius: float,
+    outer_disp_cap: float,
+    align_ref: np.ndarray | None,
+) -> tuple[np.ndarray, bool]:
+    """Project an out-of-bounds candidate back onto the union of DFT trust balls."""
+    if _in_trust_region(
+        candidate,
+        history=history,
+        anchor=anchor,
+        movable=movable,
+        trust_radius=trust_radius,
+        outer_disp_cap=outer_disp_cap,
+    ):
+        return candidate, False
+
+    lo, hi = 0.0, 1.0
+    best = start_in_bounds.copy()
+    delta = candidate - start_in_bounds
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        trial = start_in_bounds + mid * delta
+        if align_ref is not None:
+            trial, _ = _kabsch_align_to_reference(trial, align_ref)
+        if _in_trust_region(
+            trial,
+            history=history,
+            anchor=anchor,
+            movable=movable,
+            trust_radius=trust_radius,
+            outer_disp_cap=outer_disp_cap,
+        ):
+            best = trial
+            lo = mid
+        else:
+            hi = mid
+    return best, True
+
+
+def _lowest_projected_curvature(
+    coords: np.ndarray,
+    *,
+    symbols: list[str],
+    calc: Any,
+    search_frozen: list[int],
+    internal: bool,
+    mode: np.ndarray | None,
+) -> float:
+    """Evaluate Sella's lowest projected Hessian eigenvalue at ``coords``."""
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+    from sella import Sella
+
+    probe_atoms = Atoms(symbols=symbols, positions=coords.copy())
+    probe_atoms.calc = calc
+    if search_frozen:
+        probe_atoms.set_constraint(FixAtoms(indices=search_frozen))
+    kwargs: dict[str, Any] = {
+        "order": 1,
+        "internal": internal,
+        "logfile": "/dev/null",
+    }
+    if not internal and search_frozen:
+        kwargs["proj_rot"] = False
+        kwargs["proj_trans"] = False
+    dyn = Sella(probe_atoms, **kwargs)
+    if mode is not None:
+        free_basis = dyn.pes.get_Ufree()
+        if free_basis is not None:
+            projected = mode.reshape(-1) @ np.asarray(free_basis)
+            pnorm = float(np.linalg.norm(projected))
+            if pnorm >= 1e-12:
+                dyn.pes.v0 = projected / pnorm
+    probe_atoms.get_forces()
+    free_basis = dyn.pes.get_Ufree()
+    if dyn.pes.v0 is None and free_basis is not None:
+        g_free = np.asarray(dyn.pes.get_g(), dtype=float) @ np.asarray(free_basis)
+        if float(np.linalg.norm(g_free)) < 1e-10 and g_free.size > 0:
+            seed = np.arange(1, g_free.size + 1, dtype=float)
+            dyn.pes.v0 = seed / float(np.linalg.norm(seed))
+    dyn.pes.diag(**dyn.diagkwargs)
+    evals = np.asarray(dyn.pes.get_HL_projected(dyn.pes.get_Unred()).evals, dtype=float)
+    return float(evals[0]) if evals.size else float("nan")
 
 
 def find_ts_delta(
@@ -607,12 +812,16 @@ def find_ts_delta(
     adaptive trust region around evaluated DFT points.
 
     Acceptance is strictly fail-closed: returns only when the *unwrapped*
-    exact target calculator satisfies ``physical_fmax < fmax_ev_a`` over all
-    movable atoms.  When ``baseline_calculator`` is ``None``, defaults to
-    ``make_zero_baseline_calculator()`` (pure online GP-Sella).
+    exact target calculator satisfies ``physical_fmax < fmax_ev_a`` over every
+    atom that remains movable in the returned cluster AND projected saddle
+    curvature is negative. When ``active_indices`` is supplied, the returned
+    cluster preserves the active-subspace freeze set ``search_frozen`` so
+    omitted spectators are never misrepresented as force-converged movable
+    atoms. Supplied calculator instances are serialized per evaluation and
+    should not be shared concurrently across unrelated searches.
     """
     from ase import Atoms
-    from ase.calculators.calculator import all_changes
+    from ase.calculators.calculator import Calculator, all_changes
     from ase.constraints import FixAtoms
     from sella import Sella
 
@@ -650,6 +859,11 @@ def find_ts_delta(
         mode = mode / mode_norm
 
     search_frozen = saddle_search_frozen_indices(cluster, active_indices)
+    returned_frozen = (
+        list(search_frozen)
+        if active_indices is not None
+        else list(cluster.frozen_indices)
+    )
     movable = _movable_indices(len(cluster.symbols), search_frozen)
     if not movable:
         raise ValueError("find_ts_delta requires at least one movable atom")
@@ -691,15 +905,11 @@ def find_ts_delta(
         if align_free and dft_coords_history:
             work_coords, _ = _kabsch_align_to_reference(work_coords, ref_coords)
         atoms = Atoms(symbols=cluster.symbols, positions=work_coords)
-        dft_calc.calculate(atoms, ("energy", "forces"), all_changes)
-        e_dft = float(dft_calc.results["energy"])
-        f_dft = np.asarray(dft_calc.results["forces"], dtype=float).copy()
+        e_dft, f_dft = _eval_calculator_atomic(dft_calc, atoms)
         if not (np.isfinite(e_dft) and np.all(np.isfinite(f_dft))):
             raise RuntimeError("target calculator returned non-finite energy or forces")
 
-        base_calc.calculate(atoms, ("energy", "forces"), all_changes)
-        e_base = float(base_calc.results["energy"])
-        f_base = np.asarray(base_calc.results["forces"], dtype=float).copy()
+        e_base, f_base = _eval_calculator_atomic(base_calc, atoms)
         if not (np.isfinite(e_base) and np.all(np.isfinite(f_base))):
             raise RuntimeError(
                 "baseline calculator returned non-finite energy or forces"
@@ -723,7 +933,7 @@ def find_ts_delta(
         delta_g = (f_base[movable_arr] - f_dft[movable_arr]).reshape(-1)
         gp.add_observation(x_vec, delta_e, delta_g)
 
-        fmax = _force_fmax(f_dft, search_frozen)
+        fmax = _force_fmax(f_dft, returned_frozen)
         dft_coords_history.append(work_coords)
         dft_energy_history.append(e_dft)
         dft_forces_history.append(f_dft)
@@ -743,15 +953,66 @@ def find_ts_delta(
         }
     )
     if fmax0 < fmax_ev_a:
+        # Never shortcut on forces alone: probe exact target projected curvature
+        # within the remaining DFT call budget to distinguish a true saddle from
+        # a force-converged minimum.
+        class _BudgetProbeCalc(Calculator):
+            implemented_properties = ["energy", "forces"]
+
+            def calculate(
+                self, atoms=None, properties=("energy",), system_changes=all_changes
+            ) -> None:
+                super().calculate(atoms, properties, system_changes)
+                if atoms is None:
+                    raise ValueError("BudgetProbeCalc requires Atoms")
+                pos = atoms.positions.copy()
+                if np.allclose(pos, coords0, atol=1e-12, rtol=0.0):
+                    self.results = {
+                        "energy": e0,
+                        "forces": dft_forces_history[0].copy(),
+                    }
+                    return
+                if len(dft_coords_history) >= max_dft_calls:
+                    raise RuntimeError(
+                        f"Delta-Sella exhausted {max_dft_calls} DFT calls while "
+                        f"probing initial stationary-point curvature for {cluster.name}"
+                    )
+                ep, fp, _, _, _, _ = _eval_exact(pos)
+                self.results = {"energy": ep, "forces": fp}
+
+        lowest_curv0 = _lowest_projected_curvature(
+            coords0,
+            symbols=cluster.symbols,
+            calc=_BudgetProbeCalc(),
+            search_frozen=search_frozen,
+            internal=internal,
+            mode=mode,
+        )
+        if not np.isfinite(lowest_curv0) or lowest_curv0 >= -1e-6:
+            raise RuntimeError(
+                f"initial stationary geometry for {cluster.name} is not a "
+                "first-order saddle "
+                f"(lowest projected curvature {lowest_curv0:.6f} >= 0)"
+            )
         return (
-            replace(cluster, coords=coords0.copy(), name=f"{cluster.name}-delta-ts"),
+            replace(
+                cluster,
+                coords=coords0.copy(),
+                frozen_indices=returned_frozen,
+                name=f"{cluster.name}-delta-ts",
+            ),
             {
                 "method": "delta-sella-v1",
                 "baseline": resolved_baseline_name,
-                "dft_force_calls": 1,
+                "dft_force_calls": len(dft_coords_history),
                 "surrogate_force_calls": 0,
                 "outer_iterations": 0,
                 "physical_fmax_ev_a": fmax0,
+                "unmasked_movable_fmax_ev_a": _force_fmax(
+                    dft_forces_history[0], cluster.frozen_indices
+                ),
+                "active_subspace_frozen": active_indices is not None,
+                "lowest_projected_curvature": lowest_curv0,
                 "required_fmax_ev_a": fmax_ev_a,
                 "final_energy_ev": e0,
                 "gp_lengthscale_a": gp.hyperparams.lengthscale,
@@ -765,7 +1026,8 @@ def find_ts_delta(
     last_stop_reason = "initial"
     last_pred_err = 0.0
 
-    for outer_iter in range(1, max_dft_calls):
+    while len(dft_coords_history) < max_dft_calls:
+        outer_iter = len(trace)
         # Continue from the latest evaluated point when walking along a clean
         # trust-region chain (saddle forces can rise transiently over an
         # inflection ridge), otherwise re-anchor at the lowest-fmax DFT point.
@@ -823,15 +1085,19 @@ def find_ts_delta(
 
         stop_reason = "inner_max_steps"
         cand_coords = anchor_coords.copy()
+        prev_in_bounds = anchor_coords.copy()
         prev_cur = anchor_coords.copy()
         stall_count = 0
         outer_disp_cap = max(0.80, 4.0 * trust_radius)
+        align_target = ref_coords if align_free else None
         for _ in range(inner_max_steps):
             try:
                 dyn.step()
-            except AssertionError:
-                # Sella's RestrictedAtomicStep asserts step norm > 0 when the
-                # surrogate gradient has already vanished to machine precision.
+            except AssertionError as exc:
+                if not _is_sella_zero_step_assertion(exc):
+                    raise
+                if _force_fmax(atoms.get_forces(), search_frozen) >= surr_fmax_tol:
+                    raise
                 stop_reason = "surrogate_converged"
                 break
             dyn.delta = min(float(dyn.delta), step_cap)
@@ -843,20 +1109,28 @@ def find_ts_delta(
             else:
                 cur_aligned = cur
 
-            # Distance from the union of trust balls around evaluated DFT points.
-            nearest_disp = min(
-                _max_atom_disp(cur_aligned, prev, movable)
-                for prev in dft_coords_history
+            # Enforce trust-ball containment BEFORE checking surrogate force
+            # convergence so out-of-bounds candidates never reach DFT.
+            clamped_coords, crossed_boundary = _clamp_to_trust_region(
+                prev_in_bounds,
+                cur_aligned,
+                history=dft_coords_history,
+                anchor=anchor_coords,
+                movable=movable,
+                trust_radius=trust_radius,
+                outer_disp_cap=outer_disp_cap,
+                align_ref=align_target,
             )
-            anchor_disp = _max_atom_disp(cur_aligned, anchor_coords, movable)
-            surr_fmax = _force_fmax(atoms.get_forces(), search_frozen)
-            cand_coords = cur_aligned
+            if crossed_boundary:
+                cand_coords = clamped_coords
+                stop_reason = "trust_boundary"
+                break
 
+            prev_in_bounds = cur_aligned
+            cand_coords = cur_aligned
+            surr_fmax = _force_fmax(atoms.get_forces(), search_frozen)
             if surr_fmax < surr_fmax_tol:
                 stop_reason = "surrogate_converged"
-                break
-            if nearest_disp >= trust_radius or anchor_disp >= outer_disp_cap:
-                stop_reason = "trust_boundary"
                 break
             if step_move < 1e-6:
                 stall_count += 1
@@ -876,7 +1150,8 @@ def find_ts_delta(
             torch_mod.cuda.empty_cache()
 
         # Anti-duplication guard: if surrogate stalled on top of an existing DFT
-        # point, nudge cleanly along the exact DFT force direction at anchor.
+        # point, nudge cleanly along the exact DFT force direction at anchor,
+        # constrained strictly inside the active trust region.
         min_hist_disp = min(
             _max_atom_disp(cand_coords, prev, movable) for prev in dft_coords_history
         )
@@ -893,10 +1168,19 @@ def find_ts_delta(
                     _max_atom_disp(cand_plus, prev, movable)
                     for prev in dft_coords_history
                 )
-                if plus_dist >= 1e-4:
-                    cand_coords = cand_plus
-                else:
-                    cand_coords = anchor_coords - nudge * unit_f
+                raw_nudge = (
+                    cand_plus if plus_dist >= 1e-4 else anchor_coords - nudge * unit_f
+                )
+                cand_coords, _ = _clamp_to_trust_region(
+                    anchor_coords,
+                    raw_nudge,
+                    history=dft_coords_history,
+                    anchor=anchor_coords,
+                    movable=movable,
+                    trust_radius=trust_radius,
+                    outer_disp_cap=outer_disp_cap,
+                    align_ref=align_target,
+                )
                 stop_reason = "antidup_nudge"
 
         step_disp = _max_atom_disp(cand_coords, anchor_coords, movable)
@@ -908,7 +1192,8 @@ def find_ts_delta(
             pred_fmax,
             force_pred_err,
         ) = _eval_exact(cand_coords)
-        assert pred_fmax is not None and force_pred_err is not None
+        if pred_fmax is None or force_pred_err is None:
+            raise RuntimeError("DeltaGP prior observation missing before outer step")
         last_stop_reason = stop_reason
         last_pred_err = force_pred_err
 
@@ -933,10 +1218,35 @@ def find_ts_delta(
         )
 
         if fmax_dft < fmax_ev_a:
+            # Verify negative projected saddle curvature on the updated
+            # surrogate (which interpolates exact DFT energy & forces at
+            # accepted_coords and prior steps) before accepting as a TS.
+            verify_surr = make_delta_surrogate_calculator(
+                base_calc,
+                gp,
+                movable_indices=movable,
+                frozen_indices=search_frozen,
+            )
+            lowest_curv = _lowest_projected_curvature(
+                accepted_coords,
+                symbols=cluster.symbols,
+                calc=verify_surr,
+                search_frozen=search_frozen,
+                internal=internal,
+                mode=mode,
+            )
+            total_surrogate_calls += verify_surr.eval_calls
+            if not np.isfinite(lowest_curv) or lowest_curv >= -1e-6:
+                raise RuntimeError(
+                    f"Delta-Sella converged to a non-saddle stationary point for "
+                    f"{cluster.name} "
+                    f"(lowest projected curvature {lowest_curv:.6f} >= 0)"
+                )
             return (
                 replace(
                     cluster,
                     coords=accepted_coords.copy(),
+                    frozen_indices=returned_frozen,
                     name=f"{cluster.name}-delta-ts",
                 ),
                 {
@@ -946,6 +1256,11 @@ def find_ts_delta(
                     "surrogate_force_calls": total_surrogate_calls,
                     "outer_iterations": outer_iter,
                     "physical_fmax_ev_a": fmax_dft,
+                    "unmasked_movable_fmax_ev_a": _force_fmax(
+                        f_dft, cluster.frozen_indices
+                    ),
+                    "active_subspace_frozen": active_indices is not None,
+                    "lowest_projected_curvature": lowest_curv,
                     "required_fmax_ev_a": fmax_ev_a,
                     "final_energy_ev": e_dft,
                     "gp_lengthscale_a": gp.hyperparams.lengthscale,
