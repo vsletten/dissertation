@@ -501,3 +501,307 @@ class TestPartialHessian:
         freq = frequencies(bent, CHEAP)
         if freq.imaginary_mode is not None:
             assert np.allclose(freq.imaginary_mode[0], 0.0)
+
+    def test_finite_difference_phva_only_displaces_free_atoms_and_warm_starts(
+        self, opt_water, monkeypatch
+    ):
+        from dataclasses import replace
+
+        frozen = replace(opt_water, frozen_indices=[0])
+        real_grad = pipeline._gradient_with_dm0
+        recorded: list[tuple[np.ndarray, bool]] = []
+
+        def spy_grad(cluster, settings, *, dm0=None, **kwargs):
+            recorded.append((cluster.coords.copy(), dm0 is not None))
+            return real_grad(cluster, settings, dm0=dm0, **kwargs)
+
+        monkeypatch.setattr(pipeline, "_gradient_with_dm0", spy_grad)
+
+        numerical = frequencies_finite_difference(frozen, CHEAP, step_bohr=1e-3)
+        analytic = frequencies(frozen, CHEAP)
+
+        # 2 free atoms * 3 axes * 2 signs = 12 gradients (not 18 for 3 atoms).
+        assert len(recorded) == 12
+        assert all(has_dm0 for _, has_dm0 in recorded)
+        # Frozen atom 0 is never displaced.
+        assert all(np.allclose(c[0], frozen.coords[0]) for c, _ in recorded)
+        # Vibrational modes (>100 cm^-1) match analytic PHVA within 0.2 cm^-1;
+        # near-zero unprojected rotational modes (~20-30 cm^-1) amplify O(h^2)
+        # eigenvalue error by 1/(2*sqrt(lambda)), so allow 2.0 cm^-1 there.
+        assert numerical.frequencies_cm.shape == analytic.frequencies_cm.shape == (6,)
+        assert numerical.frequencies_cm[3:] == pytest.approx(
+            analytic.frequencies_cm[3:], abs=0.2
+        )
+        assert numerical.frequencies_cm[:3] == pytest.approx(
+            analytic.frequencies_cm[:3], abs=2.0
+        )
+        assert numerical.imaginary_cm == pytest.approx(analytic.imaginary_cm, abs=0.2)
+        assert numerical.electronic_hartree == pytest.approx(
+            analytic.electronic_hartree, abs=1e-10
+        )
+
+    def test_cpu_phva_uses_atmlst_free_and_matches_full_hessian_slice(
+        self, opt_water, monkeypatch
+    ):
+        from dataclasses import replace
+
+        frozen = replace(opt_water, frozen_indices=[0])
+        free = [1, 2]
+        mf = pipeline._make_scf(build_mol(frozen, CHEAP), CHEAP)
+        e_full = float(mf.kernel())
+        full_hess = np.asarray(mf.Hessian().kernel())
+        ref = pipeline._partial_hessian_analysis(
+            frozen, CHEAP, mf.mol, full_hess, e_full
+        )
+
+        # Spy on hessobj.kernel to prove atmlst=[1, 2] is passed directly without
+        # any full-Hessian kernel() call.
+        real_hess_method = pipeline._hessian_method
+        seen_atmlst: list[list[int] | None] = []
+
+        def spy_hess_method(mf_obj, settings_obj, *, atmlst=None):
+            hobj = real_hess_method(mf_obj, settings_obj, atmlst=atmlst)
+            real_kernel = hobj.kernel
+
+            def wrapped_kernel(*args, **kwargs):
+                seen_atmlst.append(kwargs.get("atmlst"))
+                return real_kernel(*args, **kwargs)
+
+            hobj.kernel = wrapped_kernel
+            return hobj
+
+        monkeypatch.setattr(pipeline, "_hessian_method", spy_hess_method)
+
+        phva_hess = pipeline._compute_hessian(mf, frozen, CHEAP)
+        assert seen_atmlst == [free]
+        assert np.allclose(phva_hess[0], 0.0)
+        assert np.allclose(phva_hess[:, 0], 0.0)
+        assert np.allclose(phva_hess[np.ix_(free, free)], full_hess[np.ix_(free, free)])
+
+        seen_atmlst.clear()
+        got = frequencies(frozen, CHEAP)
+        assert seen_atmlst == [free]
+        assert got.frequencies_cm == pytest.approx(ref.frequencies_cm, abs=1e-6)
+        assert got.imaginary_cm == pytest.approx(ref.imaginary_cm, abs=1e-6)
+
+    def test_gpu_free_block_hessian_matches_exact_rhf_and_falls_back_on_low_mem(
+        self, opt_water, monkeypatch
+    ):
+        import sys
+        import types
+        from dataclasses import replace
+
+        from pyscf import lib
+        from pyscf.hessian import rhf as pyscf_rhf_hess
+
+        class _FakeCpArray(np.ndarray):
+            def get(self):
+                return np.asarray(self)
+
+        def _wrap(arr, dtype=None):
+            return np.asarray(arr, dtype=dtype).view(_FakeCpArray)
+
+        avail_bytes = [1024**3]
+
+        fake_cp = types.ModuleType("cupy")
+        fake_cp.int64 = np.int64
+        fake_cp.asarray = _wrap
+        fake_cp.zeros = lambda shape, dtype=float: _wrap(np.zeros(shape, dtype=dtype))
+        fake_cp.empty_like = lambda a: _wrap(np.empty_like(a))
+        fake_cp.any = np.any
+        fake_cp.isinf = np.isinf
+        fake_cp.isnan = np.isnan
+        fake_cp.ix_ = np.ix_
+        fake_cp.get_default_memory_pool = lambda: types.SimpleNamespace(
+            free_all_blocks=lambda: None
+        )
+
+        fake_rhf = types.ModuleType("gpu4pyscf.hessian.rhf")
+        fake_rhf.ALIGNED = 4
+        fake_lib = types.ModuleType("gpu4pyscf.lib")
+        fake_lib.logger = lib.logger
+        fake_helper = types.ModuleType("gpu4pyscf.lib.cupy_helper")
+        fake_helper.contract = lambda sub, a, b: _wrap(
+            np.einsum(sub, np.asarray(a), np.asarray(b))
+        )
+        fake_helper.get_avail_mem = lambda: avail_bytes[0]
+        fake_helper.krylov = lambda aop, b, tol=1e-9, max_cycle=30, verbose=0: _wrap(
+            lib.krylov(
+                lambda x: np.asarray(aop(_wrap(x))),
+                np.asarray(b),
+                tol=tol,
+                max_cycle=max_cycle,
+            )
+        )
+        fake_gto = types.ModuleType("gpu4pyscf.pbc.gto")
+        fake_gto.int1e = types.SimpleNamespace(
+            int1e_ipovlp=lambda m: _wrap(m.intor("int1e_ipovlp", comp=3))
+        )
+
+        for mod_name, mod_obj in (
+            ("cupy", fake_cp),
+            ("gpu4pyscf", types.ModuleType("gpu4pyscf")),
+            ("gpu4pyscf.hessian", types.ModuleType("gpu4pyscf.hessian")),
+            ("gpu4pyscf.hessian.rhf", fake_rhf),
+            ("gpu4pyscf.lib", fake_lib),
+            ("gpu4pyscf.lib.cupy_helper", fake_helper),
+            ("gpu4pyscf.pbc", types.ModuleType("gpu4pyscf.pbc")),
+            ("gpu4pyscf.pbc.gto", fake_gto),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+        frozen = replace(opt_water, frozen_indices=[0])
+        free = [1, 2]
+        mol = build_mol(frozen, CHEAP)
+        mf = pipeline._make_scf(mol, CHEAP)
+        mf.kernel()
+        cpu_h = mf.Hessian()
+        full_ref = np.asarray(cpu_h.kernel())
+
+        class FakeGpuHess:
+            __module__ = "gpu4pyscf.hessian.rhf"
+
+            def __init__(self, h):
+                self.base = h.base
+                self.mol = h.mol
+                self.verbose = 0
+                self.max_memory = h.max_memory
+                self.max_cycle = h.max_cycle
+                self.level_shift = 0.0
+
+            def partial_hess_elec(self, mo_e, mo_c, mo_o, atmlst, max_mem, log):
+                return _wrap(
+                    cpu_h.partial_hess_elec(
+                        np.asarray(mo_e), np.asarray(mo_c), np.asarray(mo_o)
+                    )
+                )
+
+            def make_h1(self, mo_c, mo_o, chkfile, atmlst, log):
+                mc = np.asarray(mo_c)
+                mocc = mc[:, np.asarray(mo_o) > 0]
+                h1ao = np.asarray(cpu_h.make_h1(mc, np.asarray(mo_o)))
+                return _wrap(np.einsum("kxab,ap,bo->kxpo", h1ao, mc, mocc))
+
+            def gen_vind(self, mo_c, mo_o):
+                fx = pyscf_rhf_hess.gen_vind(
+                    self.base, np.asarray(mo_c), np.asarray(mo_o)
+                )
+                return lambda x: _wrap(fx(np.asarray(x)))
+
+            def hess_nuc(self, m, atmlst=None):
+                return cpu_h.hess_nuc(m, atmlst=atmlst)
+
+        # 1) Full memory parity to machine precision on free block
+        got = pipeline._gpu_free_block_hessian(FakeGpuHess(cpu_h), free, CHEAP)
+        assert np.allclose(got[0], 0.0)
+        assert np.allclose(got[:, 0], 0.0)
+        assert np.allclose(
+            got[np.ix_(free, free)], full_ref[np.ix_(free, free)], atol=1e-10
+        )
+
+        # 2) Sub-ALIGNED**2 memory (enough for 1 atom, < 16 atoms) runs small blocks
+        nao, nocc = mf.mo_coeff.shape[0], int(np.sum(mf.mo_occ > 0))
+        one_atom_bytes = int(
+            2.5
+            * max(
+                8 * 3 * (nao * nocc * 3 + nao * nao),
+                8 * nao * nao * 3 * 3,
+            )
+        )
+        avail_bytes[0] = one_atom_bytes
+        got_small_blk = pipeline._gpu_free_block_hessian(
+            FakeGpuHess(cpu_h), free, CHEAP
+        )
+        assert np.allclose(
+            got_small_blk[np.ix_(free, free)], full_ref[np.ix_(free, free)], atol=1e-10
+        )
+
+        # 3) Memory below 1-atom threshold falls back to CPU inside _scf_hessian
+        avail_bytes[0] = 64
+        gpu_settings = replace(CHEAP, use_gpu=True)
+        real_make_scf = pipeline._make_scf
+        real_hess_method = pipeline._hessian_method
+
+        def fake_make_scf(m, s):
+            return real_make_scf(m, replace(s, use_gpu=False))
+
+        def fake_hess_method(mf_obj, s, *, atmlst=None):
+            if s.use_gpu:
+                return FakeGpuHess(mf_obj.Hessian())
+            return real_hess_method(mf_obj, s, atmlst=atmlst)
+
+        monkeypatch.setattr(pipeline, "_make_scf", fake_make_scf)
+        monkeypatch.setattr(pipeline, "_hessian_method", fake_hess_method)
+
+        with pytest.warns(RuntimeWarning, match="retrying this Hessian on CPU"):
+            _, _, fallback_hess = pipeline._scf_hessian(frozen, gpu_settings)
+        assert np.allclose(
+            fallback_hess[np.ix_(free, free)], full_ref[np.ix_(free, free)], atol=1e-10
+        )
+
+    def test_r2scan3c_hessian_correction_atmlst_skips_frozen_atoms(
+        self, opt_water, monkeypatch
+    ):
+        mol = build_mol(opt_water, CHEAP)
+        calls = 0
+
+        def fake_corr(work_mol, *, gradient, use_gpu):
+            nonlocal calls
+            calls += 1
+            coords = np.asarray(work_mol.atom_coords(), dtype=float)
+            # Linear synthetic gradient so central difference is exact.
+            return {"gradient": 0.5 * coords}
+
+        monkeypatch.setattr(pipeline, "_r2scan3c_correction", fake_corr)
+
+        full = pipeline._r2scan3c_hessian_correction(mol, R2SCAN3C)
+        assert calls == 18
+
+        calls = 0
+        free = [1, 2]
+        partial = pipeline._r2scan3c_hessian_correction(mol, R2SCAN3C, atmlst=free)
+        assert calls == 12
+        assert np.allclose(partial[0], 0.0)
+        assert np.allclose(partial[np.ix_(free, free)], full[np.ix_(free, free)])
+
+    def test_solve_scf_warm_or_cold_retries_cold_when_warm_fails(self, monkeypatch):
+        attempts: list[bool] = []
+
+        class FakeScf:
+            def __init__(self):
+                self.converged = False
+
+            def kernel(self, dm0=None):
+                attempts.append(dm0 is not None)
+                self.converged = dm0 is None
+                return -75.0
+
+        monkeypatch.setattr(pipeline, "build_mol", lambda cluster, settings: object())
+        monkeypatch.setattr(pipeline, "_make_scf", lambda mol, settings: FakeScf())
+
+        mf, e = pipeline._solve_scf_warm_or_cold(water(), CHEAP, dm0=np.eye(3))
+        assert mf.converged is True
+        assert e == -75.0
+        assert attempts == [True, False]
+
+    def test_solve_scf_warm_or_cold_retries_cold_when_warm_raises(self, monkeypatch):
+        attempts: list[bool] = []
+
+        class FakeScf:
+            def __init__(self):
+                self.converged = False
+
+            def kernel(self, dm0=None):
+                attempts.append(dm0 is not None)
+                if dm0 is not None:
+                    raise RuntimeError("DIIS warm-start breakdown")
+                self.converged = True
+                return -75.5
+
+        monkeypatch.setattr(pipeline, "build_mol", lambda cluster, settings: object())
+        monkeypatch.setattr(pipeline, "_make_scf", lambda mol, settings: FakeScf())
+
+        mf, e = pipeline._solve_scf_warm_or_cold(water(), CHEAP, dm0=np.eye(3))
+        assert mf.converged is True
+        assert e == -75.5
+        assert attempts == [True, False]
