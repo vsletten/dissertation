@@ -231,6 +231,18 @@ def make_orbmol_ase_calculator(
         _surrogate_orbmol = None
 
     if _surrogate_orbmol is not None:
+        if device == "cuda":
+            try:
+                import torch
+            except ImportError as exc:
+                raise ImportError(
+                    "OrbMol requires the optional 'orb-models' + 'torch' packages. "
+                    "Install with: uv pip install 'orb-models>=0.5'"
+                ) from exc
+            if not torch.cuda.is_available():
+                raise RuntimeError(
+                    "GPU requested for OrbMol, but torch.cuda.is_available() is False"
+                )
         return _surrogate_orbmol(
             charge=charge,
             spin=spin,

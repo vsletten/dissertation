@@ -33,6 +33,11 @@ gpu = [
 skala = [
     "skala-cuda12x",
 ]
+# Conservative MLIP baselines (e.g. OrbMol, Apache-2.0) for Delta-Sella TS
+# acceleration. Kept optional so base/dev and CI stay Torch-free.
+mlip = [
+    "orb-models>=0.5",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
@@ -58,3 +63,8 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.uv]
+# orb-models 0.7 pins dm-tree==0.1.8 whose bundled abseil-cpp fails under
+# GCC 13 + CMake 4; dm-tree 0.1.9 ships API-identical Python 3.13 wheels.
+override-dependencies = ["dm-tree>=0.1.9"]

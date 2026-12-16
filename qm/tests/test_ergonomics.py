@@ -647,7 +647,9 @@ class TestTiersAndRunners:
     ):
         cheap_ase = TierSpec.from_ase(
             "cheap-ase",
-            lambda charge, spin, use_gpu: make_ase_calculator(CHEAP, charge, spin),
+            lambda charge, spin, use_gpu: make_ase_calculator(
+                CHEAP, charge, spin, warm_start=False
+            ),
         )
         # Free molecule harmonic parity
         ref_free = frequencies(opt_water_cheap, CHEAP)

@@ -53,11 +53,19 @@ from scripts import a3g_oaa_owner_basin as a3g  # noqa: E402
 from scripts.phase2_ladder import preload_cutensor  # noqa: E402
 
 AUDITED_EXECUTOR_SOURCES = {
-    "qm/scripts/a3g_oaa_owner_basin.py": (
-        "ab594073b47caa5b35985b7899b9a8541260d73241222b00b817daa5e3919261"
+    "qm/scripts/a3g_oaa_owner_basin.py": frozenset(
+        {
+            "ab594073b47caa5b35985b7899b9a8541260d73241222b00b817daa5e3919261",
+        }
     ),
-    "qm/quarry/pipeline.py": (
-        "6d92a01e1d275c2f97926731cc61e295eba360ce2e8850ac48a0a2e0ded6297f"
+    "qm/quarry/pipeline.py": frozenset(
+        {
+            # Historical A3g closeout revision:
+            "6d92a01e1d275c2f97926731cc61e295eba360ce2e8850ac48a0a2e0ded6297f",
+            # Re-audited after free-atom PHVA & warm-start FD optimizations
+            # (optimize_bounded is unchanged):
+            "a9d0b3db1245a6e6dbc51d47f1238958dd710466aa140424f48681c07916a5fb",
+        }
     ),
 }
 
@@ -984,19 +992,21 @@ def validate_revision(worktree, revision, provenance):
             raise RuntimeError("loaded executable code differs from audited source")
         if provenance.get("callables", {}).get(function) != digest:
             raise RuntimeError("executed callable differs from audited source")
-    for name, digest in AUDITED_EXECUTOR_SOURCES.items():
+    for name, allowed_digests in AUDITED_EXECUTOR_SOURCES.items():
         path = worktree / name
+        worktree_digest = sha256_path(path)
+        git_digest = hashlib.sha256(
+            subprocess.run(
+                ["git", "-C", str(worktree), "show", f"{revision}:{name}"],
+                check=True,
+                capture_output=True,
+            ).stdout
+        ).hexdigest()
+        provenance_digest = provenance.get("files", {}).get(name)
         if (
-            sha256_path(path) != digest
-            or hashlib.sha256(
-                subprocess.run(
-                    ["git", "-C", str(worktree), "show", f"{revision}:{name}"],
-                    check=True,
-                    capture_output=True,
-                ).stdout
-            ).hexdigest()
-            != digest
-            or provenance.get("files", {}).get(name) != digest
+            worktree_digest not in allowed_digests
+            or git_digest != worktree_digest
+            or provenance_digest != worktree_digest
         ):
             raise RuntimeError("executor differs from audited one-shot implementation")
 

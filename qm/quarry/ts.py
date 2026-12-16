@@ -13,6 +13,7 @@ Gonzalez--Schlegel integrator.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -28,6 +29,8 @@ from quarry.pipeline import (
     FrequencyResult,
     _gradient_method,
     _make_scf,
+    _solve_scf_warm_or_cold,
+    _to_host_dm,
     build_mol,
     frequencies,
     frequency_geometry_fingerprint,
@@ -39,40 +42,107 @@ HARTREE_TO_EV = 27.211386245988
 BOHR_TO_ANGSTROM = 0.529177210903
 
 
-def make_ase_calculator(settings: DftSettings, charge: int, spin: int):
+def make_ase_calculator(
+    settings: DftSettings,
+    charge: int,
+    spin: int,
+    *,
+    warm_start: bool = True,
+    warm_start_max_rmsd_a: float = 0.25,
+    warm_start_max_atom_disp_a: float = 0.35,
+):
     """An ASE calculator that evaluates PySCF energy/forces for quarry.
 
     Constructed per-cluster (charge/spin are electronic state, not
     geometry), so Sella and other ASE drivers can move atoms freely.
+
+    When ``warm_start`` is True (default), each consecutive evaluation within
+    the displacement guard reuses the previously converged SCF density matrix
+    ``dm0`` (stored on host memory to avoid GPU pool retention). If a
+    warm-started SCF raises or does not converge, it transparently retries from
+    a cold MINAO guess before raising. Calculator instances are intended for
+    single-job trajectories and serialize concurrent ``calculate()`` calls with
+    an internal lock so cached ``dm0`` and ``results`` never interleave.
     """
     from ase.calculators.calculator import Calculator, all_changes
 
     class PyscfCalculator(Calculator):
         implemented_properties = ["energy", "forces"]
 
+        def __init__(self):
+            super().__init__()
+            self._lock = threading.RLock()
+            self._last_coords: np.ndarray | None = None
+            self._last_symbols: list[str] | None = None
+            self._last_dm: np.ndarray | None = None
+            self.scf_calls: int = 0
+            self.warm_starts: int = 0
+            self.warm_start_fallbacks: int = 0
+
+        def _eligible_dm0(
+            self, symbols: list[str], coords: np.ndarray
+        ) -> np.ndarray | None:
+            if (
+                not warm_start
+                or self._last_dm is None
+                or self._last_coords is None
+                or self._last_symbols != symbols
+                or self._last_coords.shape != coords.shape
+            ):
+                return None
+            disp = np.linalg.norm(coords - self._last_coords, axis=1)
+            rmsd = float(np.sqrt(np.mean(disp**2)))
+            max_disp = float(np.max(disp)) if disp.size else 0.0
+            if rmsd <= warm_start_max_rmsd_a and max_disp <= warm_start_max_atom_disp_a:
+                return self._last_dm
+            return None
+
         def calculate(
             self, atoms=None, properties=("energy",), system_changes=all_changes
         ):
-            super().calculate(atoms, properties, system_changes)
-            cluster = Cluster(
-                name="ase-eval",
-                symbols=list(atoms.symbols),
-                coords=atoms.positions.copy(),
-                charge=charge,
-                spin=spin,
-            )
-            mf = _make_scf(build_mol(cluster, settings), settings)
-            e = mf.kernel()
-            if not mf.converged:
-                raise RuntimeError("SCF did not converge during ASE evaluation")
-            grad = _gradient_method(mf, settings).kernel()
-            if hasattr(grad, "get"):  # cupy -> numpy when running on GPU
-                grad = grad.get()
-            grad = np.asarray(grad)
-            self.results = {
-                "energy": float(e) * HARTREE_TO_EV,
-                "forces": -grad * (HARTREE_TO_EV / BOHR_TO_ANGSTROM),
-            }
+            with self._lock:
+                super().calculate(atoms, properties, system_changes)
+                symbols = list(atoms.symbols)
+                coords = atoms.positions.copy()
+                cluster = Cluster(
+                    name="ase-eval",
+                    symbols=symbols,
+                    coords=coords,
+                    charge=charge,
+                    spin=spin,
+                )
+                dm0 = self._eligible_dm0(symbols, coords)
+                mf = _make_scf(build_mol(cluster, settings), settings)
+                self.scf_calls += 1
+                if dm0 is not None:
+                    self.warm_starts += 1
+                    try:
+                        e = mf.kernel(dm0=dm0)
+                        warm_ok = bool(mf.converged)
+                    except Exception:
+                        e = None
+                        warm_ok = False
+                    if not warm_ok:
+                        self.warm_start_fallbacks += 1
+                        mf = _make_scf(build_mol(cluster, settings), settings)
+                        self.scf_calls += 1
+                        e = mf.kernel()
+                else:
+                    e = mf.kernel()
+                if not mf.converged:
+                    raise RuntimeError("SCF did not converge during ASE evaluation")
+                if warm_start:
+                    self._last_dm = _to_host_dm(mf.make_rdm1())
+                    self._last_coords = coords.copy()
+                    self._last_symbols = symbols
+                grad = _gradient_method(mf, settings).kernel()
+                if hasattr(grad, "get"):  # cupy -> numpy when running on GPU
+                    grad = grad.get()
+                grad = np.asarray(grad)
+                self.results = {
+                    "energy": float(e) * HARTREE_TO_EV,
+                    "forces": -grad * (HARTREE_TO_EV / BOHR_TO_ANGSTROM),
+                }
 
     return PyscfCalculator()
 
@@ -879,12 +949,46 @@ def constrained_scan(
             frozen = ",".join(str(k + 1) for k in sorted(current.frozen_indices))
             constraint += f"$freeze\nxyz {frozen}\n"
         mf = _make_scf(build_mol(current, settings), settings)
+        evaluated_steps: list[tuple[np.ndarray, float]] = []
+
+        def _record_step(
+            envs: dict[str, Any],
+            steps: list[tuple[np.ndarray, float]] = evaluated_steps,
+        ) -> None:
+            scanner = envs.get("g_scanner")
+            if scanner is not None and not getattr(scanner, "converged", True):
+                return
+            step_coords = envs.get("coords")
+            step_energy = envs.get("energy")
+            if step_coords is not None and step_energy is not None:
+                steps.append(
+                    (np.asarray(step_coords, dtype=float).copy(), float(step_energy))
+                )
+
         with constraints_file(constraint) as path:
-            mol_opt = geometric_optimize(mf, maxsteps=max_steps, constraints=path)
-        coords = mol_opt.atom_coords() * BOHR_TO_ANGSTROM
+            mol_opt = geometric_optimize(
+                mf,
+                maxsteps=max_steps,
+                constraints=path,
+                callback=_record_step,
+            )
+        final_bohr = np.asarray(mol_opt.atom_coords(), dtype=float)
+        coords = final_bohr * BOHR_TO_ANGSTROM
         current = replace(current, coords=coords, name=f"{cluster.name}-r{r:.2f}")
-        mf2 = _make_scf(build_mol(current, settings), settings)
-        e = float(mf2.kernel())
+        # Reuse the exact converged SCF energy from geomeTRIC whenever the
+        # returned final geometry matches an evaluated step (avoiding a
+        # redundant cold SCF at every scan point).
+        reused_energy: float | None = None
+        for step_bohr, step_e in reversed(evaluated_steps):
+            if step_bohr.shape == final_bohr.shape and np.allclose(
+                step_bohr, final_bohr, atol=1e-12, rtol=0.0
+            ):
+                reused_energy = step_e
+                break
+        if reused_energy is not None:
+            e = reused_energy
+        else:
+            _, e = _solve_scf_warm_or_cold(current, settings)
         results.append((r, e, current))
     return results
 
