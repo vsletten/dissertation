@@ -8,11 +8,15 @@ license = { text = "MIT" }
 dependencies = [
     "numpy>=1.26",
     "pyscf>=2.6",
+    "pyscf-dispersion>=1.2; sys_platform == 'linux'",
     "geometric>=1.0",
     "sella>=2.3",
     "ase>=3.23",
     "goodvibes>=3.2",
 ]
+
+[project.scripts]
+quarry = "quarry.cli:main"
 
 [project.optional-dependencies]
 # GPU extra is intentionally not installed in CI/test environments; it only

@@ -157,3 +157,7 @@ A different worker label does not establish process independence: compare intern
 
 ### A3g verifier preflight must precede GPU initialization (2026-09-06)
 A syntactically valid production candidate previously reached cuTENSOR preload before its verifier identity receipt was parsed or validated. CLI and library verification now share one locked preflight, passing its validated source, runtime, reservation, and stage snapshots into recomputation; CPU-only regressions assert identity rejection and late-stage artifact rejection never initialize the GPU.
+
+
+### Sella 2.5 `order=1` zero-step convergence on minima under ASE 3.29 (2026-12-12)
+Under ASE 3.29, `Optimizer.irun()` checks `gradient_converged()` before step 0, so `Sella(atoms, order=1).run(fmax=...)` returns `True` immediately (`nsteps == 0`) on an already force-converged minimum without ever running `pes.diag()` to check curvature. Saddle wrappers must diagnose projected curvature (`pes.diag(**diagkwargs)` followed by `pes.get_HL_projected(pes.get_Unred()).evals[0] < 0`) whenever initial forces already clear `fmax` or `pes.H.evals is None`.

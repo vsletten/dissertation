@@ -12,9 +12,16 @@ layer never changes.
 
 from __future__ import annotations
 
+import hashlib
 import math
-from dataclasses import dataclass, field
+import os
+import re
+import stat
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 
@@ -34,6 +41,273 @@ class SiteFamily(Enum):
     AL_OH_AL = 500  # petra kind "Oaa"
 
 
+_ROLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_EXTXYZ_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ELEMENT_SYMBOL_RE = re.compile(r"^[A-Z][a-z]?$")
+_RESERVED_EXTXYZ_KEYS = frozenset(
+    {"Properties", "name", "charge", "spin", "site_family", "note"}
+)
+_INTERNAL_EXTRA_KEYS = frozenset({"_default_name"})
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Escape ASCII/C1 control bytes so untrusted labels cannot spoof terminal text."""
+    out: list[str] = []
+    for ch in str(text):
+        code = ord(ch)
+        if code < 32 or 0x7F <= code <= 0x9F:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def _atomic_write_batch(items: list[tuple[Path, str]]) -> list[Path]:
+    """Atomically stage and commit one or more text files without following symlinks.
+
+    Each target is written to a unique ``mkstemp`` temporary file (``O_CREAT |
+    O_EXCL``) in its destination directory so concurrent writers never collide
+    and planted symlinks are never followed. When multiple files are committed
+    together, pre-existing targets are snapshotted so any mid-commit failure
+    rolls back cleanly without leaving partial outputs.
+    """
+    if not items:
+        return []
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None]] = []
+    committed: list[tuple[Path, Path | None]] = []
+
+    try:
+        for dest, payload in items:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            existing_mode: int | None = None
+            try:
+                st = os.lstat(dest)
+                if stat.S_ISREG(st.st_mode):
+                    existing_mode = stat.S_IMODE(st.st_mode)
+            except FileNotFoundError:
+                existing_mode = None
+
+            fd, tmp_str = tempfile.mkstemp(
+                prefix=f".{dest.name}.",
+                suffix=".tmp",
+                dir=dest.parent,
+            )
+            tmp_path = Path(tmp_str)
+            try:
+                if existing_mode is not None:
+                    os.fchmod(fd, existing_mode)
+                else:
+                    umask = os.umask(0)
+                    os.umask(umask)
+                    os.fchmod(fd, 0o666 & ~umask)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            staged.append((dest, tmp_path))
+
+        if len(staged) > 1:
+            for dest, _ in staged:
+                try:
+                    st = os.lstat(dest)
+                except FileNotFoundError:
+                    backups.append((dest, None))
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    bfd, bstr = tempfile.mkstemp(
+                        prefix=f".{dest.name}.bak.",
+                        suffix=".tmp",
+                        dir=dest.parent,
+                    )
+                    os.close(bfd)
+                    bpath = Path(bstr)
+                    bpath.write_bytes(dest.read_bytes())
+                    backups.append((dest, bpath))
+                elif stat.S_ISLNK(st.st_mode):
+                    bfd, bstr = tempfile.mkstemp(
+                        prefix=f".{dest.name}.bak.",
+                        suffix=".tmp",
+                        dir=dest.parent,
+                    )
+                    os.close(bfd)
+                    bpath = Path(bstr)
+                    bpath.unlink()
+                    os.symlink(os.readlink(dest), bpath)
+                    backups.append((dest, bpath))
+                else:
+                    backups.append((dest, None))
+        else:
+            backups = [(staged[0][0], None)]
+
+        for (dest, tmp_path), (_, bpath) in zip(staged, backups, strict=True):
+            os.replace(tmp_path, dest)
+            committed.append((dest, bpath))
+    except BaseException:
+        for dest, bpath in reversed(committed):
+            try:
+                if bpath is not None and (bpath.exists() or bpath.is_symlink()):
+                    os.replace(bpath, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for _, tmp_path in staged:
+            tmp_path.unlink(missing_ok=True)
+        for _, bpath in backups:
+            if bpath is not None:
+                bpath.unlink(missing_ok=True)
+        raise
+    else:
+        for _, bpath in backups:
+            if bpath is not None:
+                bpath.unlink(missing_ok=True)
+        return [dest for dest, _ in staged]
+
+
+def _atomic_write_text(dest: Path, payload: str) -> Path:
+    return _atomic_write_batch([(dest, payload)])[0]
+
+
+def _validate_role_name(role: str) -> str:
+    if not isinstance(role, str) or not _ROLE_NAME_RE.fullmatch(role):
+        raise ValueError(
+            f"invalid atom role '{role}': expected identifier matching "
+            "[A-Za-z_][A-Za-z0-9_-]*"
+        )
+    return role
+
+
+def _quote_extxyz_value(value: str | int | float | bool) -> str:
+    if isinstance(value, bool):
+        return "T" if value else "F"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Extended-XYZ header float values must be finite")
+        return f"{value:.12g}"
+    text = str(value)
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    return f'"{escaped}"'
+
+
+def _parse_extxyz_header_with_quotes(line: str) -> tuple[dict[str, str], set[str]]:
+    """Parse ``key=value`` pairs from an Extended-XYZ header and track quoted keys."""
+    out: dict[str, str] = {}
+    quoted_keys: set[str] = set()
+    n = len(line)
+    idx = 0
+    while idx < n:
+        while idx < n and line[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        eq = line.find("=", idx)
+        if eq == -1:
+            raise ValueError(f"malformed Extended-XYZ header token near '{line[idx:]}'")
+        key = line[idx:eq].strip()
+        if not _EXTXYZ_KEY_RE.fullmatch(key):
+            raise ValueError(f"invalid Extended-XYZ header key '{key}'")
+        if key in out:
+            raise ValueError(f"duplicate Extended-XYZ header key '{key}'")
+        idx = eq + 1
+        if idx < n and line[idx] == '"':
+            quoted_keys.add(key)
+            idx += 1
+            chars: list[str] = []
+            closed = False
+            while idx < n:
+                ch = line[idx]
+                if ch == "\\":
+                    idx += 1
+                    if idx >= n:
+                        raise ValueError(
+                            f"unterminated escape in Extended-XYZ key '{key}'"
+                        )
+                    esc = line[idx]
+                    if esc == "n":
+                        chars.append("\n")
+                    elif esc == "r":
+                        chars.append("\r")
+                    elif esc in ('"', "\\"):
+                        chars.append(esc)
+                    else:
+                        chars.append("\\" + esc)
+                    idx += 1
+                elif ch == '"':
+                    closed = True
+                    idx += 1
+                    break
+                else:
+                    chars.append(ch)
+                    idx += 1
+            if not closed:
+                raise ValueError(f"unterminated quoted value for key '{key}'")
+            if idx < n and not line[idx].isspace():
+                raise ValueError(
+                    f"unexpected trailing characters after quoted key '{key}'"
+                )
+            out[key] = "".join(chars)
+        else:
+            start = idx
+            while idx < n and not line[idx].isspace():
+                idx += 1
+            if idx == start:
+                raise ValueError(f"missing value for Extended-XYZ key '{key}'")
+            out[key] = line[start:idx]
+    return out, quoted_keys
+
+
+def _parse_extxyz_header(line: str) -> dict[str, str]:
+    """Parse ``key=value`` pairs from an ASE-compatible Extended-XYZ header line."""
+    out, _ = _parse_extxyz_header_with_quotes(line)
+    return out
+
+
+def _coerce_unquoted_extxyz_scalar(token: str) -> str | int | float | bool:
+    if token == "T":
+        return True
+    if token == "F":
+        return False
+    try:
+        return int(token)
+    except ValueError:
+        pass
+    try:
+        val = float(token)
+        if math.isfinite(val):
+            return val
+    except ValueError:
+        pass
+    return token
+
+
+def _is_extxyz_comment(comment: str) -> bool:
+    stripped = comment.lstrip()
+    return stripped.startswith("Properties=") or " Properties=" in comment
+
+
+def _parse_frozen_flag(token: str) -> bool:
+    if token in ("1", "T", "True", "true"):
+        return True
+    if token in ("0", "F", "False", "false"):
+        return False
+    raise ValueError(f"invalid Extended-XYZ frozen flag '{token}'")
+
+
 @dataclass
 class Cluster:
     """A molecular model: geometry + electronic state + constraint set."""
@@ -46,6 +320,7 @@ class Cluster:
     frozen_indices: list[int] = field(default_factory=list)
     site_family: SiteFamily | None = None
     note: str = ""
+    roles: dict[int, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.coords = np.asarray(self.coords, dtype=float).reshape(-1, 3)
@@ -53,6 +328,20 @@ class Cluster:
             raise ValueError("symbols and coords length mismatch")
         if any(not 0 <= i < len(self.symbols) for i in self.frozen_indices):
             raise ValueError("frozen index out of range")
+        normalized_roles: dict[int, str] = {}
+        seen_roles: set[str] = set()
+        for raw_idx, raw_role in dict(self.roles or {}).items():
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int | np.integer):
+                raise TypeError("role atom index must be an integer")
+            idx = int(raw_idx)
+            if not 0 <= idx < len(self.symbols):
+                raise ValueError(f"role atom index {idx} out of range")
+            role = _validate_role_name(raw_role)
+            if role in seen_roles:
+                raise ValueError(f"duplicate atom role '{role}'")
+            seen_roles.add(role)
+            normalized_roles[idx] = role
+        self.roles = dict(sorted(normalized_roles.items()))
 
     @property
     def formula(self) -> str:
@@ -60,6 +349,78 @@ class Cluster:
         for s in self.symbols:
             counts[s] = counts.get(s, 0) + 1
         return "".join(f"{el}{n if n > 1 else ''}" for el, n in sorted(counts.items()))
+
+    def atom_index(self, selector: int | str) -> int:
+        """Resolve a 0-based atom index, integer string, or semantic role name."""
+        if isinstance(selector, bool):
+            raise TypeError("atom selector must be an int or role string, not bool")
+        if isinstance(selector, int | np.integer):
+            idx = int(selector)
+            if not 0 <= idx < len(self.symbols):
+                raise IndexError(
+                    f"atom index {idx} out of range for {len(self.symbols)} atoms"
+                )
+            return idx
+        if isinstance(selector, str):
+            token = selector.strip()
+            if not token:
+                raise ValueError("atom selector must not be empty")
+            if token.isdigit() or (token.startswith("-") and token[1:].isdigit()):
+                idx = int(token)
+                if not 0 <= idx < len(self.symbols):
+                    raise IndexError(
+                        f"atom index {idx} out of range for {len(self.symbols)} atoms"
+                    )
+                return idx
+            for idx, role in self.roles.items():
+                if role == token:
+                    return idx
+            available = (
+                ", ".join(f"{role}->{idx}" for idx, role in self.roles.items())
+                or "none"
+            )
+            raise KeyError(
+                f"unknown atom role '{token}' (available roles: {available})"
+            )
+        raise TypeError(f"unsupported atom selector type {type(selector).__name__}")
+
+    def atom_indices(
+        self, selectors: Iterable[int | str], *, unique: bool = True
+    ) -> list[int]:
+        """Resolve an iterable of atom selectors (indices or roles) to 0-based ints."""
+        resolved = [self.atom_index(sel) for sel in selectors]
+        if unique and len(set(resolved)) != len(resolved):
+            raise ValueError(f"duplicate atom indices in selector list: {resolved}")
+        return resolved
+
+    def atom_label(self, index: int | str) -> str:
+        """Human-readable atom tag, e.g. ``Si1(Si_atk)`` or ``O0``."""
+        idx = self.atom_index(index)
+        role = self.roles.get(idx)
+        return (
+            f"{self.symbols[idx]}{idx}({role})" if role else f"{self.symbols[idx]}{idx}"
+        )
+
+    def with_roles(
+        self, roles: dict[int, str], *, replace_existing: bool = False
+    ) -> Cluster:
+        """Return a copy with merged (or replaced) semantic atom roles."""
+        merged = {} if replace_existing else dict(self.roles)
+        merged.update(roles)
+        return replace(self, roles=merged)
+
+    def structural_hash(self) -> str:
+        """Name- and role-invariant SHA-256 of geometry, charge, spin, and freezes."""
+        if not np.all(np.isfinite(self.coords)):
+            raise ValueError("structural_hash requires finite coordinates")
+        clean = np.where(self.coords == 0.0, 0.0, self.coords)
+        frozen = ",".join(str(i) for i in sorted(set(self.frozen_indices)))
+        lines = [f"q={self.charge} s={self.spin} frozen={frozen}"]
+        lines.extend(
+            f"{sym} {x:.10f} {y:.10f} {z:.10f}"
+            for sym, (x, y, z) in zip(self.symbols, clean, strict=True)
+        )
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
     def to_xyz(self, comment: str = "") -> str:
         lines = [str(len(self.symbols)), comment or self.name]
@@ -69,12 +430,343 @@ class Cluster:
         ]
         return "\n".join(lines)
 
+    def to_extxyz(
+        self,
+        *,
+        info: dict[str, str | int | float | bool] | None = None,
+    ) -> str:
+        """Serialize to ASE Extended-XYZ preserving state, freezes, and roles."""
+        if not self.symbols:
+            raise ValueError("Extended-XYZ requires at least one atom")
+        if not np.all(np.isfinite(self.coords)):
+            raise ValueError("Extended-XYZ requires finite coordinates")
+        header_parts = [
+            "Properties=species:S:1:pos:R:3:frozen:I:1:role:S:1",
+            f"name={_quote_extxyz_value(self.name)}",
+            f"charge={_quote_extxyz_value(int(self.charge))}",
+            f"spin={_quote_extxyz_value(int(self.spin))}",
+        ]
+        if self.site_family is not None:
+            header_parts.append(
+                f"site_family={_quote_extxyz_value(self.site_family.name)}"
+            )
+        if self.note:
+            header_parts.append(f"note={_quote_extxyz_value(self.note)}")
+        if info:
+            for key, val in info.items():
+                if not _EXTXYZ_KEY_RE.fullmatch(key):
+                    raise ValueError(f"invalid Extended-XYZ info key '{key}'")
+                if key in _RESERVED_EXTXYZ_KEYS:
+                    raise ValueError(
+                        f"Extended-XYZ info key '{key}' is reserved by Cluster metadata"
+                    )
+                header_parts.append(f"{key}={_quote_extxyz_value(val)}")
+
+        frozen_set = set(self.frozen_indices)
+        lines = [str(len(self.symbols)), " ".join(header_parts)]
+        for idx, (sym, (x, y, z)) in enumerate(
+            zip(self.symbols, self.coords, strict=True)
+        ):
+            frozen_flag = 1 if idx in frozen_set else 0
+            role_token = self.roles.get(idx, "-")
+            lines.append(f"{sym} {x:.12f} {y:.12f} {z:.12f} {frozen_flag} {role_token}")
+        return "\n".join(lines)
+
+    @classmethod
+    def from_extxyz_with_info(
+        cls, text: str, *, name: str | None = None
+    ) -> tuple[Cluster, dict[str, str]]:
+        """Parse a single-frame Extended-XYZ (or plain XYZ) block and extra info."""
+        frames = load_xyz_frames(text, parse_text=True)
+        if not frames:
+            raise ValueError("XYZ input is empty")
+        if len(frames) > 1:
+            raise ValueError(
+                f"expected 1 XYZ frame, found {len(frames)}; use load_xyz_frames()"
+            )
+        cluster, extra = frames[0]
+        if name is not None:
+            cluster = replace(cluster, name=name)
+        return cluster, extra
+
+    @classmethod
+    def from_extxyz(cls, text: str, *, name: str | None = None) -> Cluster:
+        """Parse a single-frame Extended-XYZ or plain 4-column XYZ block."""
+        cluster, _ = cls.from_extxyz_with_info(text, name=name)
+        return cluster
+
+    def save(
+        self,
+        path: str | Path,
+        *,
+        info: dict[str, str | int | float | bool] | None = None,
+    ) -> Path:
+        """Atomically write this cluster as an Extended-XYZ file."""
+        dest = Path(path)
+        payload = self.to_extxyz(info=info) + "\n"
+        return _atomic_write_text(dest, payload)
+
+    @classmethod
+    def load_with_info(
+        cls, path: str | Path, *, name: str | None = None
+    ) -> tuple[Cluster, dict[str, str | int | float | bool]]:
+        """Load a single-frame XYZ/Extended-XYZ file and non-reserved header info."""
+        src = Path(path)
+        text = src.read_text(encoding="utf-8")
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        quoted_keys: set[str] = set()
+        if len(lines) >= 2 and _is_extxyz_comment(lines[1]):
+            _, quoted_keys = _parse_extxyz_header_with_quotes(lines[1])
+        cluster, raw_extra = cls.from_extxyz_with_info(text)
+        is_default = raw_extra.get("_default_name") == "1"
+        if name is not None:
+            cluster = replace(cluster, name=name)
+        elif is_default:
+            cluster = replace(cluster, name=src.stem)
+        typed_info: dict[str, str | int | float | bool] = {}
+        for key, raw_val in raw_extra.items():
+            if key in _RESERVED_EXTXYZ_KEYS or key in _INTERNAL_EXTRA_KEYS:
+                continue
+            typed_info[key] = (
+                raw_val
+                if key in quoted_keys
+                else _coerce_unquoted_extxyz_scalar(raw_val)
+            )
+        return cluster, typed_info
+
+    @classmethod
+    def load(cls, path: str | Path, *, name: str | None = None) -> Cluster:
+        """Load a single-frame Extended-XYZ or plain XYZ file."""
+        cluster, _ = cls.load_with_info(path, name=name)
+        return cluster
+
     def to_pyscf_atom(self) -> str:
         """Geometry block for ``pyscf.gto.M(atom=...)`` (Angstrom)."""
         return "; ".join(
             f"{s} {x:.8f} {y:.8f} {z:.8f}"
             for s, (x, y, z) in zip(self.symbols, self.coords, strict=True)
         )
+
+
+def _parse_single_frame(
+    n_atoms: int, comment: str, atom_lines: list[str]
+) -> tuple[Cluster, dict[str, str]]:
+    if n_atoms <= 0:
+        raise ValueError(f"XYZ atom count must be positive, got {n_atoms}")
+    if len(atom_lines) != n_atoms:
+        raise ValueError(
+            f"XYZ frame declared {n_atoms} atoms, found {len(atom_lines)} atom lines"
+        )
+
+    if not _is_extxyz_comment(comment):
+        symbols: list[str] = []
+        coords = np.empty((n_atoms, 3), dtype=float)
+        for row_idx, line in enumerate(atom_lines):
+            parts = line.split()
+            if len(parts) != 4:
+                raise ValueError(
+                    f"plain XYZ line {row_idx + 1} must have 4 fields, got {len(parts)}"
+                )
+            sym = parts[0]
+            if not _ELEMENT_SYMBOL_RE.fullmatch(sym):
+                raise ValueError(
+                    f"invalid element symbol '{sym}' on XYZ line {row_idx + 1}"
+                )
+            xyz = [float(parts[1]), float(parts[2]), float(parts[3])]
+            if not all(math.isfinite(v) for v in xyz):
+                raise ValueError(f"non-finite coordinates on XYZ line {row_idx + 1}")
+            symbols.append(sym)
+            coords[row_idx] = xyz
+        stripped_comment = comment.strip()
+        extra: dict[str, str] = {}
+        if stripped_comment:
+            if _has_control_chars(stripped_comment):
+                raise ValueError(
+                    "XYZ structure comment/name contains terminal control characters"
+                )
+            frame_name = stripped_comment
+        else:
+            frame_name = "cluster"
+            extra["_default_name"] = "1"
+        return Cluster(name=frame_name, symbols=symbols, coords=coords), extra
+
+    header = _parse_extxyz_header(comment)
+    props_raw = header.get("Properties")
+    if not props_raw:
+        raise ValueError("Extended-XYZ header missing Properties specification")
+    prop_tokens = props_raw.split(":")
+    if len(prop_tokens) < 6 or len(prop_tokens) % 3 != 0:
+        raise ValueError(f"invalid Extended-XYZ Properties '{props_raw}'")
+
+    col_offsets: dict[str, tuple[str, int, int]] = {}
+    total_cols = 0
+    for k in range(0, len(prop_tokens), 3):
+        p_name, p_type, p_count_str = prop_tokens[k : k + 3]
+        if p_type not in {"S", "R", "I", "L"}:
+            raise ValueError(f"unsupported Extended-XYZ property type '{p_type}'")
+        count = int(p_count_str)
+        if count <= 0:
+            raise ValueError(f"Extended-XYZ property '{p_name}' count must be positive")
+        if p_name in col_offsets:
+            raise ValueError(f"duplicate Extended-XYZ property '{p_name}'")
+        col_offsets[p_name] = (p_type, total_cols, count)
+        total_cols += count
+
+    if col_offsets.get("species", ("", -1, 0))[2] != 1:
+        raise ValueError("Extended-XYZ Properties must include species:S:1")
+    if col_offsets.get("pos", ("", -1, 0))[2] != 3:
+        raise ValueError("Extended-XYZ Properties must include pos:R:3")
+
+    sp_offset = col_offsets["species"][1]
+    pos_offset = col_offsets["pos"][1]
+    frozen_spec = col_offsets.get("frozen")
+    if frozen_spec is not None and (
+        frozen_spec[0] not in {"I", "L"} or frozen_spec[2] != 1
+    ):
+        raise ValueError("Extended-XYZ frozen property must have type I:1 or L:1")
+    role_spec = col_offsets.get("role")
+    if role_spec is not None and (role_spec[0] != "S" or role_spec[2] != 1):
+        raise ValueError("Extended-XYZ role property must have type S:1")
+
+    symbols = []
+    coords = np.empty((n_atoms, 3), dtype=float)
+    frozen_indices: list[int] = []
+    roles: dict[int, str] = {}
+    for row_idx, line in enumerate(atom_lines):
+        parts = line.split()
+        if len(parts) != total_cols:
+            raise ValueError(
+                f"Extended-XYZ line {row_idx + 1} expected {total_cols} columns, "
+                f"got {len(parts)}"
+            )
+        sym = parts[sp_offset]
+        if not _ELEMENT_SYMBOL_RE.fullmatch(sym):
+            raise ValueError(
+                f"invalid element symbol '{sym}' on Extended-XYZ line {row_idx + 1}"
+            )
+        xyz = [
+            float(parts[pos_offset]),
+            float(parts[pos_offset + 1]),
+            float(parts[pos_offset + 2]),
+        ]
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError(
+                f"non-finite coordinates on Extended-XYZ line {row_idx + 1}"
+            )
+        symbols.append(sym)
+        coords[row_idx] = xyz
+        if frozen_spec is not None and _parse_frozen_flag(parts[frozen_spec[1]]):
+            frozen_indices.append(row_idx)
+        if role_spec is not None:
+            role_val = parts[role_spec[1]]
+            if role_val != "-":
+                roles[row_idx] = role_val
+
+    charge = int(header.get("charge", "0"))
+    spin = int(header.get("spin", "0"))
+    if spin < 0:
+        raise ValueError(f"Extended-XYZ spin must be non-negative, got {spin}")
+
+    site_family: SiteFamily | None = None
+    if "site_family" in header:
+        fam_name = header["site_family"]
+        try:
+            site_family = SiteFamily[fam_name]
+        except KeyError as exc:
+            raise ValueError(f"unknown SiteFamily '{fam_name}'") from exc
+
+    extra = {k: v for k, v in header.items() if k not in _RESERVED_EXTXYZ_KEYS}
+    if "name" in header and header["name"]:
+        if _has_control_chars(header["name"]):
+            raise ValueError(
+                "Extended-XYZ structure name contains terminal control characters"
+            )
+        frame_name = header["name"]
+    else:
+        frame_name = "cluster"
+        extra["_default_name"] = "1"
+
+    cluster = Cluster(
+        name=frame_name,
+        symbols=symbols,
+        coords=coords,
+        charge=charge,
+        spin=spin,
+        frozen_indices=frozen_indices,
+        site_family=site_family,
+        note=header.get("note", ""),
+        roles=roles,
+    )
+    return cluster, extra
+
+
+def load_xyz_frames(
+    source: str | Path, *, parse_text: bool = False
+) -> list[tuple[Cluster, dict[str, str]]]:
+    """Read one or more concatenated Extended-XYZ or plain-XYZ frames."""
+    if parse_text:
+        text = str(source)
+        default_stem: str | None = None
+    else:
+        src = Path(source)
+        text = src.read_text(encoding="utf-8")
+        default_stem = src.stem
+
+    lines = text.splitlines()
+    frames: list[tuple[Cluster, dict[str, str]]] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        while idx < total and not lines[idx].strip():
+            idx += 1
+        if idx >= total:
+            break
+        count_token = lines[idx].strip()
+        try:
+            n_atoms = int(count_token)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid XYZ atom count '{count_token}' on line {idx + 1}"
+            ) from exc
+        if idx + 1 >= total:
+            raise ValueError("unexpected end of XYZ input before comment line")
+        comment = lines[idx + 1]
+        start = idx + 2
+        end = start + n_atoms
+        if end > total:
+            raise ValueError(
+                f"unexpected end of XYZ frame: needed {n_atoms} atom lines, "
+                f"found {total - start}"
+            )
+        cluster, extra = _parse_single_frame(n_atoms, comment, lines[start:end])
+        if default_stem is not None and extra.get("_default_name") == "1":
+            frame_label = (
+                default_stem if len(frames) == 0 else f"{default_stem}-{len(frames)}"
+            )
+            cluster = replace(cluster, name=frame_label)
+        frames.append((cluster, extra))
+        idx = end
+    return frames
+
+
+def dump_xyz_frames(
+    frames: Iterable[Cluster | tuple[Cluster, dict[str, str | int | float | bool]]],
+    path: str | Path | None = None,
+) -> str:
+    """Serialize multiple clusters (with optional per-frame info) to Extended-XYZ."""
+    blocks: list[str] = []
+    for item in frames:
+        if isinstance(item, tuple):
+            cluster, info = item
+            blocks.append(cluster.to_extxyz(info=info))
+        else:
+            blocks.append(item.to_extxyz())
+    if not blocks:
+        raise ValueError("dump_xyz_frames requires at least one frame")
+    payload = "\n".join(blocks) + "\n"
+    if path is not None:
+        _atomic_write_text(Path(path), payload)
+    return payload
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -510,6 +1202,7 @@ def _bridged_dimer(m2_symbol: str, r_m2_o: float, charge: int, name: str) -> Clu
         symbols=symbols,
         coords=np.array(coords),
         charge=charge,
+        roles={0: "Obr", 1: "Si_atk", 2: f"{m2_symbol}_2"},
     )
 
 
@@ -528,7 +1221,18 @@ def aluminosilicate_dimer() -> Cluster:
 
 
 def merge(a: Cluster, b: Cluster, name: str | None = None) -> Cluster:
-    """One cluster from two (frozen sets carried over, charges added)."""
+    """One cluster from two (frozen sets and semantic roles carried over)."""
+    offset = len(a.symbols)
+    merged_roles = dict(a.roles)
+    used_names = set(merged_roles.values())
+    for idx, role in sorted(b.roles.items()):
+        candidate = role
+        suffix = 2
+        while candidate in used_names:
+            candidate = f"{role}_{suffix}"
+            suffix += 1
+        merged_roles[idx + offset] = candidate
+        used_names.add(candidate)
     return Cluster(
         name=name or f"{a.name}+{b.name}",
         symbols=[*a.symbols, *b.symbols],
@@ -537,9 +1241,10 @@ def merge(a: Cluster, b: Cluster, name: str | None = None) -> Cluster:
         spin=a.spin + b.spin,
         frozen_indices=[
             *a.frozen_indices,
-            *(i + len(a.symbols) for i in b.frozen_indices),
+            *(i + offset for i in b.frozen_indices),
         ],
         site_family=a.site_family,
+        roles=merged_roles,
     )
 
 
@@ -601,12 +1306,21 @@ def hydrolysis_complex(
             rotated = shifted
     else:
         raise ValueError(f"unknown attack mode '{mode}'")
+    attacker_roles = dict(attacker.roles)
+    if not attacker_roles and attacker.symbols and attacker.symbols[0] == "O":
+        attacker_roles[0] = "Ow"
+        h_ord = 1
+        for idx in range(1, len(attacker.symbols)):
+            if attacker.symbols[idx] == "H":
+                attacker_roles[idx] = f"Hw{h_ord}"
+                h_ord += 1
     moved = Cluster(
         name=attacker.name,
         symbols=list(attacker.symbols),
         coords=rotated + target,
         charge=attacker.charge,
         spin=attacker.spin,
+        roles=attacker_roles,
     )
     return merge(dimer, moved, name=f"{dimer.name}+{attacker.name}")
 
@@ -728,6 +1442,7 @@ def protonated_bridge_complex(
             f"the residual H2O is the attacker in {n_water} explicit waters"
             f"{family_note}"
         ),
+        roles=dict(complex_.roles),
     )
 
 
@@ -801,6 +1516,7 @@ def concerted_acid_relay_endpoints(
         frozen_indices=list(template.frozen_indices),
         site_family=template.site_family,
         note="intact unprotonated bridge; H3O+ -> solvent relay -> Obr",
+        roles=dict(template.roles),
     )
 
     product_coords = (
@@ -903,6 +1619,7 @@ def concerted_acid_relay_endpoints(
         frozen_indices=list(template.frozen_indices),
         site_family=template.site_family,
         note="hydrolyzed product; hydronium proton delivered to Obr during attack",
+        roles=dict(template.roles),
     )
     return ConcertedRelayEndpoints(
         reactant=reactant,
@@ -1012,6 +1729,20 @@ def separated_acid_relay_endpoints(
         spectator_position - 0.5 * (donor_position + attacker_position),
     )
 
+    sep_roles = dict(dimer.roles)
+    used_role_names = set(sep_roles.values())
+    for r_idx, r_name in (
+        (attacker_oxygen, "Ow"),
+        (attacker_oxygen + 1, "Hw1"),
+        (attacker_oxygen + 2, "Hw2"),
+        (donor_oxygen, "O_donor"),
+        (relay_oxygen, "O_relay"),
+        (spectator_oxygen, "O_spec"),
+    ):
+        if r_idx not in sep_roles and r_name not in used_role_names:
+            sep_roles[r_idx] = r_name
+            used_role_names.add(r_name)
+
     reactant = Cluster(
         name=f"{dimer.name}+{SEPARATED_ACID_FAMILY}-reactant",
         symbols=list(a1e.reactant.symbols),
@@ -1024,6 +1755,7 @@ def separated_acid_relay_endpoints(
             "intact unprotonated bridge; H3O+ donor -> H2O relay -> Obr; "
             "distinct neutral H2O attacks Si"
         ),
+        roles=dict(sep_roles),
     )
 
     product_coords = coords.copy()
@@ -1124,6 +1856,7 @@ def separated_acid_relay_endpoints(
             "hydrolyzed product; neutral attacker remains Si-bound while "
             "the donor/relay wire protonates Obr"
         ),
+        roles=dict(sep_roles),
     )
     return SeparatedRelayEndpoints(
         reactant=reactant,
@@ -1208,6 +1941,7 @@ def bridge_side_hydronium_endpoints(
             "intact bridge; bridge-side H3O+ carries migrated physical H; "
             "distinct neutral H2O attacks Si"
         ),
+        roles=dict(a1f.reactant.roles),
     )
 
     # A1f already built the exact collision-safe atom-matched product selected
@@ -1228,6 +1962,7 @@ def bridge_side_hydronium_endpoints(
             "migrated H remains on neutral water, and the distinct attacker "
             "remains Si-bound"
         ),
+        roles=dict(a1f.product.roles),
     )
     return BridgeSideHydroniumEndpoints(
         reactant=reactant,

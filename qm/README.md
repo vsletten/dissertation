@@ -22,8 +22,11 @@ rate module, the emitters, and the provenance store.
 
 | Module | Role |
 |---|---|
-| `quarry/clusters.py` | Terminated, constrained aluminosilicate clusters per KMC site family (100s–500s) and protonation state |
+| `quarry/clusters.py` | Terminated, constrained aluminosilicate clusters per KMC site family (100s–500s), semantic atom roles, and Extended-XYZ I/O |
 | `quarry/pipeline.py` | The tiered protocol as composable steps: xtb screen → DFT opt+freq → TS + IRC → high-level single points |
+| `quarry/tiers.py` | Named MLIP/DFT tier presets (`orbmol`, `cheap`, `fast-dft`, `survey`, `prod`) and uniform two-speed stage runners |
+| `quarry/inspect.py` | Chemical structure diffing (covalent/H-bonds, proton-owner transfers, frozen-shell drift) and normal-mode stretch decomposition |
+| `quarry/cli.py` | `quarry` CLI (`build`, `tag`, `inspect`, `diff`, `sp`, `opt`, `scan`, `ts`, `modes`, `tiers`, `lease`) |
 | `quarry/rates.py` | Quasi-RRHO ΔG‡ → Eyring k(T) with Wigner/Eckart tunneling (gated against closed-form values) |
 | `quarry/emit.py` | Petra deck fragments + legacy `data.rxn`, every number with provenance |
 | `quarry/store.py` | SQLite store of structures/jobs/results |
@@ -33,8 +36,26 @@ rate module, the emitters, and the provenance store.
 
 ```bash
 cd qm
-uv sync --extra dev        # CPU stack + test tooling
+uv sync --extra dev        # CPU stack + test tooling + `quarry` CLI (includes pyscf-dispersion on Linux for `fast-dft`)
 uv run pytest              # fast, CPU-only gate (tiny molecules, small basis)
+```
+
+### Ad-hoc CLI & Two-Speed Prototyping
+
+Clusters serialize as ASE-compatible **Extended-XYZ** preserving `charge`, `spin`, `frozen_indices`, and semantic atom roles (`Obr`, `Si_atk`, `Ow`, `Hw1`, etc.), so you can probe mechanisms from the shell without one-off scripts or raw atom indices:
+
+```bash
+# Build a tagged hydrolysis complex (or cut from a petra deck with --deck/--site)
+uv run quarry build disilicate --attack water -o start.xyz
+uv run quarry inspect start.xyz
+
+# Prototype a relaxed scan & saddle search on a fast tier (e.g. orbmol or cheap),
+# then promote the exact same command to --tier survey (or --delta / --seed-tier)
+uv run quarry scan start.xyz Si_atk Ow --start 2.4 --stop 1.7 --num 5 \
+  --tier orbmol -o scan.xyz --crest-out crest.xyz
+uv run quarry diff start.xyz crest.xyz
+uv run quarry ts crest.xyz -o ts.xyz --tier survey --seed-tier orbmol --verify --gpu
+uv run quarry modes ts.xyz --tier survey --anim-out ts_mode0.xyz --gpu
 ```
 
 On the workstation (RTX 4090), add the GPU extra and run the smoke test:
